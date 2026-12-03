@@ -12,6 +12,7 @@ struct StunUdpMuxMonitorConfiguration {
 	uint16_t localPort = 0; // Explicit shared UDP port required
 	string serverHost;
 	uint16_t serverPort = 3478;
+	optional<string> localAddress; // Restrict a shared endpoint monitor to one of its sockets
 };
 
 enum class StunBindingState { Pending = 0, Succeeded, Failed };

@@ -22,7 +22,7 @@ thread_local const IceUdpMuxListener *CallbackListener = nullptr;
 std::mutex ProxyProtocolMutex;
 std::set<std::pair<string, uint16_t>> ProxyProtocolEndpoints;
 IceUdpMuxRequest copyRequest(const juice_mux_binding_request_t &info, uint64_t id = 0) {
-	return {info.local_ufrag, info.remote_ufrag, info.address, info.port, id};
+	return {info.local_ufrag, info.remote_ufrag, info.address, info.port, id, {}};
 }
 }
 
@@ -46,6 +46,13 @@ void IceUdpMuxListener::PendingRequestCallback(const juice_mux_pending_request_t
 
 	try {
 		auto metadata = copyRequest(info->binding, info->request_id);
+		if (listener->mSharedEndpoint) {
+			if (info->local_address)
+				metadata.localAddress = info->local_address;
+			if (!listener->unhandledStunRequestCallback(std::move(metadata)))
+				listener->reject(info->request_id);
+			return;
+		}
 		listener->removeExpiredRequests();
 		{
 			std::lock_guard lock(listener->mRequestsMutex);
@@ -91,12 +98,13 @@ IceUdpMuxListener::IceUdpMuxListener(IceUdpMuxListenerConfiguration config,
                                      std::function<void(IceUdpMuxRequest)> callback)
     : port(config.port), bindAddress(std::move(config.bindAddress)),
       unhandledStunRequestCallback(std::move(callback)), mPendingMode(true),
+      mSharedEndpoint(config.sharedEndpoint),
       mMaxPendingRequests(config.maxPendingRequests ? config.maxPendingRequests : 256),
       mRequestTimeoutMs(config.requestTimeoutMs ? config.requestTimeoutMs : 5000) {
 	if (!port || mMaxPendingRequests > 4096 || mRequestTimeoutMs > 30000)
 		throw std::invalid_argument("Invalid ICE UDP mux listener limits");
 #if !USE_NICE
-	juice_mux_pending_config_t nativeConfig{mMaxPendingRequests, mRequestTimeoutMs};
+	juice_mux_pending_config_t nativeConfig{mMaxPendingRequests, mRequestTimeoutMs, mSharedEndpoint};
 	if (juice_mux_listen_pending(bindAddress ? bindAddress->c_str() : nullptr, port,
 	                             &nativeConfig, PendingRequestCallback, this) < 0)
 		throw std::runtime_error("Failed to register pending ICE UDP mux listener");
@@ -121,12 +129,14 @@ std::unique_lock<std::mutex> IceUdpMuxListener::lockStop() {
 }
 
 shared_ptr<rtc::StunUdpMuxMonitor> IceUdpMuxListener::monitorStun(string serverHost,
-                                                               uint16_t serverPort) {
+                                                               uint16_t serverPort,
+                                                               optional<string> localAddress) {
 	auto lock = lockStop();
 	if (mStopped)
 		throw std::logic_error("ICE UDP mux listener is stopped");
 	return std::make_shared<rtc::StunUdpMuxMonitor>(
-	    StunUdpMuxMonitorConfiguration{bindAddress, port, std::move(serverHost), serverPort});
+	    StunUdpMuxMonitorConfiguration{bindAddress, port, std::move(serverHost), serverPort,
+	                                  std::move(localAddress)});
 }
 
 void IceUdpMuxListener::stop() {
@@ -327,6 +337,31 @@ void IceUdpMuxListener::setAdmission(const optional<IceUdpMuxAdmission> &admissi
 #endif
 }
 
+int IceUdpMuxListener::bindEndpointAddress(const char *address, char *reason, size_t size) {
+#if !USE_NICE
+	auto lock = lockStop();
+	if (!mSharedEndpoint || mStopped)
+		throw std::logic_error("Shared ICE endpoint is stopped");
+	return juice_mux_bind_endpoint(port, address, reason, size);
+#else
+	(void)address; (void)reason; (void)size;
+	throw std::runtime_error("ICE UDP mux requires libjuice");
+#endif
+}
+
+void IceUdpMuxListener::configureEndpoint(unsigned int maxPending, uint64_t timeoutMs, bool holdUnknown) {
+#if !USE_NICE
+	auto lock = lockStop();
+	if (!mSharedEndpoint || mStopped)
+		throw std::logic_error("Shared ICE endpoint is stopped");
+	if (juice_mux_configure_endpoint(port, maxPending, timeoutMs, holdUnknown) != JUICE_ERR_SUCCESS)
+		throw std::runtime_error("Could not configure shared ICE endpoint");
+#else
+	(void)maxPending; (void)timeoutMs; (void)holdUnknown;
+	throw std::runtime_error("ICE UDP mux requires libjuice");
+#endif
+}
+
 IceUdpMuxListenerStats IceUdpMuxListener::stats() const {
 #if !USE_NICE
 	juice_mux_stats_t result{};
@@ -335,7 +370,9 @@ IceUdpMuxListenerStats IceUdpMuxListener::stats() const {
 		throw std::runtime_error("ICE UDP mux listener is stopped");
 	return {result.received, result.rejected, result.notifications, result.duplicates,
 	        static_cast<unsigned int>(result.agents), static_cast<unsigned int>(result.mapped_tuples),
-	        static_cast<unsigned int>(result.pending)};
+	        static_cast<unsigned int>(result.pending), result.bytes_received, result.sent, result.bytes_sent,
+	        result.unroutable, result.unauthenticated, result.pending_dropped, result.replayed, result.expired,
+	        result.application_rejected, result.relay_dropped, result.relay_filtered};
 #else
 	throw std::runtime_error("ICE UDP mux requires libjuice");
 #endif

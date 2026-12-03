@@ -49,9 +49,22 @@ void IceTransport::acceptUdpMuxRequest(const optional<string> &bindAddress, uint
 #endif
 }
 
+optional<std::chrono::milliseconds> IceTransport::selectedRtt() const {
+#if USE_NICE
+	return nullopt;
+#else
+	auto rtt = juice_get_selected_rtt(mAgent.get());
+	return rtt < 0 ? nullopt : make_optional(std::chrono::milliseconds(rtt));
+#endif
+}
+
 #if !USE_NICE // libjuice
 
+#if RTC_SYSTEM_JUICE
 const int MAX_TURN_SERVERS_COUNT = 2;
+#else
+const int MAX_TURN_SERVERS_COUNT = JUICE_MAX_TURN_SERVERS_COUNT;
+#endif
 
 void IceTransport::Init() {
 	// Dummy
@@ -149,6 +162,13 @@ IceTransport::IceTransport(const Configuration &config, candidate_callback candi
 	if (!mAgent)
 		throw std::runtime_error("Failed to create the ICE agent");
 
+	std::vector<const char *> candidateAddresses;
+	for (const auto &address : config.candidateAddresses)
+		candidateAddresses.push_back(address.c_str());
+	if (juice_set_candidate_addresses(mAgent.get(), config.disableIpv6, candidateAddresses.data(),
+	                                  candidateAddresses.size()) < 0)
+		throw std::invalid_argument("Invalid ICE candidate address policy");
+
 	// ICE-TCP
 	juice_set_ice_tcp_mode(mAgent.get(), config.enableIceTcp ? JUICE_ICE_TCP_MODE_ACTIVE
 	                                                         : JUICE_ICE_TCP_MODE_NONE);
@@ -174,16 +194,11 @@ void IceTransport::addIceServer(IceServer server) {
 		return;
 	}
 
-	if (server.relayType != IceServer::RelayType::TurnUdp) {
-		PLOG_WARNING << "TURN transports TCP and TLS are not supported with libjuice";
-		return;
-	}
-
 	if (mTurnServersAdded >= MAX_TURN_SERVERS_COUNT)
 		return;
 
 	if (server.port == 0)
-		server.port = 3478; // TURN UDP port
+		server.port = server.relayType == IceServer::RelayType::TurnTls ? 5349 : 3478;
 
 	PLOG_INFO << "Using TURN server \"" << server.hostname << ":" << server.port << "\"";
 	juice_turn_server_t turn_server = {};
@@ -192,7 +207,21 @@ void IceTransport::addIceServer(IceServer server) {
 	turn_server.password = server.password.c_str();
 	turn_server.port = server.port;
 
-	if (juice_add_turn_server(mAgent.get(), &turn_server) != 0)
+#if RTC_SYSTEM_JUICE
+	if (server.relayType != IceServer::RelayType::TurnUdp)
+		throw std::runtime_error("TURN TCP and TLS require the bundled libjuice");
+	int result = juice_add_turn_server(mAgent.get(), &turn_server);
+#else
+	juice_turn_transport_t transport = JUICE_TURN_TRANSPORT_UDP;
+	if (server.relayType == IceServer::RelayType::TurnTcp)
+		transport = JUICE_TURN_TRANSPORT_TCP;
+	else if (server.relayType == IceServer::RelayType::TurnTls)
+		transport = JUICE_TURN_TRANSPORT_TLS;
+	int result = juice_add_turn_server_with_transport(mAgent.get(), &turn_server, transport);
+	if (result == JUICE_ERR_NOT_AVAIL)
+		throw std::runtime_error("TURN TLS support was disabled when building libjuice");
+#endif
+	if (result != 0)
 		throw std::runtime_error("Failed to add TURN server");
 
 	++mTurnServersAdded;
@@ -291,7 +320,8 @@ bool IceTransport::getSelectedCandidatePair(Candidate *local, Candidate *remote)
 	                                  sdpRemote, JUICE_MAX_CANDIDATE_SDP_STRING_LEN) == 0) {
 		if (local) {
 			*local = Candidate(sdpLocal, mMid);
-			local->resolve(Candidate::ResolveMode::Simple);
+			if (*sdpLocal)
+				local->resolve(Candidate::ResolveMode::Simple);
 		}
 		if (remote) {
 			*remote = Candidate(sdpRemote, mMid);
@@ -350,7 +380,8 @@ void IceTransport::processCandidate(const string &candidate) {
 void IceTransport::processGatheringDone() { changeGatheringState(GatheringState::Complete); }
 
 void IceTransport::processSelectedPairChange(Candidate local, Candidate remote) {
-	local.resolve(Candidate::ResolveMode::Simple);
+	if (local.type() != Candidate::Type::Unknown)
+		local.resolve(Candidate::ResolveMode::Simple);
 	remote.resolve(Candidate::ResolveMode::Simple);
 	mSelectedPairChangeCallback(local, remote);
 }

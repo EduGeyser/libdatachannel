@@ -2,8 +2,10 @@
 // The stalled teardown worker models the scheduling race observed on CI.
 #include "rtc/rtc.h"
 #include "juice/juice.h"
+#include "impl/datachannel.hpp"
 #include "impl/processor.hpp"
 #include "impl/peerconnection.hpp"
+#include "rtc/datachannel.hpp"
 #include <cstdlib>
 #include <future>
 #include <iostream>
@@ -46,7 +48,25 @@ static void RTC_API closed(int pc, void *ptr) {
     require(rtcDeletePeerConnection(pc) == 0, "async observer can delete its handle");
     done->set_value();
 }
+static void checkDisconnectedSend() {
+    auto transport = std::make_shared<rtc::impl::SctpTransport>(nullptr, rtc::Configuration{},
+        rtc::impl::SctpTransport::Ports{}, nullptr, nullptr, nullptr);
+    auto implementation = std::make_shared<rtc::impl::DataChannel>(
+        std::weak_ptr<rtc::impl::PeerConnection>{}, "disconnect test", "", rtc::Reliability{});
+    implementation->assignStream(0);
+    // The SCTP association can end before the peer's processor closes its channels.
+    implementation->open(transport);
+    rtc::DataChannel channel(implementation);
+    require(channel.isOpen(), "channel still reports open after SCTP disconnect");
+    try {
+        channel.send(rtc::binary{rtc::byte{42}});
+    } catch (const std::runtime_error &) {
+        return;
+    }
+    require(false, "SCTP disconnect must fail a send instead of reporting it as buffered");
+}
 int main() {
+    checkDisconnectedSend();
     require(juice_mux_listen("127.0.0.1", port, ignore, nullptr) == 0, "own endpoint");
     {
         auto [pc, dc] = peer("oldCloseUfrag");

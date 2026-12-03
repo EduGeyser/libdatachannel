@@ -77,6 +77,7 @@ public:
 	bool send(message_ptr message) override; // false if dropped
 
 	bool getSelectedCandidatePair(Candidate *local, Candidate *remote);
+	optional<std::chrono::milliseconds> selectedRtt() const;
 
 private:
 	bool outgoing(message_ptr message) override;

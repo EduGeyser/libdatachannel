@@ -21,6 +21,15 @@ The CMake library targets `libdatachannel` and `libdatachannel-static` respectiv
 
 Options `USE_GNUTLS` and `USE_MBEDTLS` allow to switch the cryptographic backend to GnuTLS and Mbed TLS respectively, otherwise OpenSSL is selected by default. The option `USE_NICE` allows to switch between libjuice as submodule (default) and libnice as system library.
 
+When building with the bundled libjuice, TURN over TCP is available in every
+configuration. TURN over TLS uses OpenSSL and verifies the relay certificate
+against the platform certificate bundle or root store and the hostname or IP
+address in the TURN URL. OpenSSL trust paths, including the `SSL_CERT_FILE` and
+`SSL_CERT_DIR` environment variables, can provide a custom trust store.
+`JUICE_ENABLE_TURN_TLS` defaults to ON with the OpenSSL backend and OFF with
+GnuTLS or Mbed TLS. Enabling it with either alternate backend also requires
+OpenSSL.
+
 The option `PREFER_SYSTEM_LIB` allows to link against the system library rather than building all the submodule. Options `USE_SYSTEM_SRTP`, `USE_SYSTEM_JUICE`, `USE_SYSTEM_USRSCTP`, `USE_SYSTEM_PLOG` and `USE_SYSTEM_JSON` allow to do the same but per submodule, for libsrtp, libjuice, libusrsctp, Plog and Nlohmann JSON respectively.
 
 If you only need Data Channels, the option `NO_MEDIA` allows to make the library lighter by removing media support. Similarly, `NO_WEBSOCKET` removes WebSocket support.

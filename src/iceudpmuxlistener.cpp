@@ -103,10 +103,19 @@ void IceUdpMuxListener::setAdmission(optional<IceUdpMuxAdmission> admission) {
 	impl()->setAdmission(admission);
 }
 
+int IceUdpMuxListener::bindEndpointAddress(const char *address, char *reason, size_t size) {
+	return impl()->bindEndpointAddress(address, reason, size);
+}
+
+void IceUdpMuxListener::configureEndpoint(unsigned int maxPending, uint64_t timeoutMs, bool holdUnknown) {
+	impl()->configureEndpoint(maxPending, timeoutMs, holdUnknown);
+}
+
 IceUdpMuxListenerStats IceUdpMuxListener::stats() const { return impl()->stats(); }
 
-shared_ptr<StunUdpMuxMonitor> IceUdpMuxListener::monitorStun(string serverHost, uint16_t serverPort) {
-	return impl()->monitorStun(std::move(serverHost), serverPort);
+shared_ptr<StunUdpMuxMonitor> IceUdpMuxListener::monitorStun(string serverHost, uint16_t serverPort,
+                                                           optional<string> localAddress) {
+	return impl()->monitorStun(std::move(serverHost), serverPort, std::move(localAddress));
 }
 
 void SetIceUdpMuxProxyProtocol(uint16_t port, optional<string> bindAddress,

@@ -66,7 +66,12 @@ void Channel::flushPendingMessages() {
 		return;
 
 	std::lock_guard lock(mFlushMutex);
-	while (messageCallback) {
+	// A callback can register a new callback and request a nested flush.
+	if (mFlushingMessages)
+		return;
+	scope_guard resetFlush([this] { mFlushingMessages = false; });
+	mFlushingMessages = true;
+	while (mOpenTriggered && messageCallback) {
 		auto next = receive();
 		if (!next)
 			break;

@@ -24,7 +24,9 @@ StunUdpMuxMonitor::StunUdpMuxMonitor(StunUdpMuxMonitorConfiguration config) {
 	auto agent = juice_create(&native);
 	if (!agent)
 		throw std::runtime_error("Failed to create STUN UDP mux monitor");
-	if (juice_set_stun_monitoring(agent, true) != JUICE_ERR_SUCCESS ||
+	const char *local = config.localAddress ? config.localAddress->c_str() : nullptr;
+	if ((local && juice_set_candidate_addresses(agent, false, &local, 1) != JUICE_ERR_SUCCESS) ||
+	    juice_set_stun_monitoring(agent, true) != JUICE_ERR_SUCCESS ||
 	    juice_gather_candidates(agent) != JUICE_ERR_SUCCESS) {
 		juice_destroy(agent);
 		throw std::runtime_error("Failed to start STUN UDP mux monitor");
