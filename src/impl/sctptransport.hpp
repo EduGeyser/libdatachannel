@@ -108,6 +108,7 @@ private:
 	struct socket *mSock;
 	std::optional<uint16_t> mNegotiatedStreamsCount;
 	std::atomic<bool> mShutdownComplete = false;
+	std::atomic<bool> mRemoteShutdownStarted = false;
 
 	Processor mProcessor;
 	std::atomic<int> mPendingRecvCount = 0;
@@ -115,7 +116,7 @@ private:
 	std::mutex mRecvMutex;
 	std::recursive_mutex mSendMutex; // buffered amount callback is synchronous
 	Queue<message_ptr> mSendQueue;
-	bool mSendShutdown = false;
+	std::atomic<bool> mSendShutdown = false;
 	std::map<uint16_t, size_t> mBufferedAmount;
 	synchronized_callback<uint16_t, size_t> mBufferedAmountCallback;
 

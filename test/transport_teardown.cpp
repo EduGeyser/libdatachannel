@@ -9,6 +9,11 @@
 #include <cstdlib>
 #include <future>
 #include <iostream>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <thread>
+#include <vector>
 using namespace std::chrono_literals;
 static constexpr int port = 49195;
 static void require(bool condition, const char *message) {
@@ -65,8 +70,133 @@ static void checkDisconnectedSend() {
     }
     require(false, "SCTP disconnect must fail a send instead of reporting it as buffered");
 }
+
+class SctpWire final : public rtc::impl::Transport {
+public:
+    bool send(rtc::message_ptr message) override {
+        std::lock_guard lock(mutex);
+        outgoing.push_back(std::move(message));
+        return true;
+    }
+
+    bool deliverTo(SctpWire &destination, std::optional<rtc::byte> kind = {}) {
+        std::vector<rtc::message_ptr> packets;
+        {
+            std::lock_guard lock(mutex);
+            packets.swap(outgoing);
+        }
+        bool found = false;
+        const size_t headerSize = sizeof(sctp_common_header);
+        for (auto &packet : packets) {
+            if (kind && packet->size() > headerSize && (*packet)[headerSize] == *kind)
+                found = true;
+            destination.recv(std::move(packet));
+        }
+        return found;
+    }
+
+private:
+    std::mutex mutex;
+    std::vector<rtc::message_ptr> outgoing;
+};
+
+static void checkSendDuringRemoteShutdown(bool completeHandshakeBeforeSend) {
+    using rtc::impl::SctpTransport;
+    using State = SctpTransport::State;
+    using CloseReason = rtc::PeerConnection::CloseReason;
+    auto initiatorWire = std::make_shared<SctpWire>();
+    auto receiverWire = std::make_shared<SctpWire>();
+    rtc::Configuration config;
+    config.maxMessageSize = 64;
+    auto initiator = std::make_shared<SctpTransport>(initiatorWire, config,
+        SctpTransport::Ports{}, nullptr, nullptr, nullptr);
+    auto receiver = std::make_shared<SctpTransport>(receiverWire, config,
+        SctpTransport::Ports{}, nullptr, nullptr, nullptr);
+    initiator->start();
+    receiver->start();
+
+    const auto exchangeUntil = [&](auto done, const char *timeoutMessage) {
+        auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!done()) {
+            require(std::chrono::steady_clock::now() < deadline, timeoutMessage);
+            std::this_thread::sleep_for(1ms);
+        }
+    };
+    const auto exchange = [&] {
+        initiatorWire->deliverTo(*receiverWire);
+        receiverWire->deliverTo(*initiatorWire);
+    };
+    exchangeUntil([&] {
+        exchange();
+        return initiator->state() == State::Connected && receiver->state() == State::Connected;
+    }, "SCTP peers did not connect");
+
+    try {
+        receiver->send(rtc::make_message(65));
+        require(false, "oversized send must be rejected");
+    } catch (const std::invalid_argument &) {
+        require(!receiver->closeReason(), "oversized send must leave the association open");
+    }
+
+    std::promise<void> receiveEntered, releaseReceive;
+    auto resumeReceive = releaseReceive.get_future();
+    if (completeHandshakeBeforeSend) {
+        // Hold the receive worker on a message while usrsctp completes the handshake.
+        receiver->onRecv([&](rtc::message_ptr message) {
+            if (message) {
+                receiveEntered.set_value();
+                resumeReceive.wait();
+            }
+        });
+        initiator->send(rtc::make_message(1));
+        auto entered = receiveEntered.get_future();
+        exchangeUntil([&] {
+            exchange();
+            return entered.wait_for(0s) == std::future_status::ready;
+        }, "SCTP receive worker did not enter callback");
+    } else {
+        // Leave an outbound message unacknowledged so the receiver cannot acknowledge SHUTDOWN.
+        require(receiver->send(rtc::make_message(1)), "SCTP receiver sent a message");
+    }
+
+    initiator->close();
+    if (completeHandshakeBeforeSend) {
+        exchangeUntil([&] {
+            receiverWire->deliverTo(*initiatorWire);
+            return initiatorWire->deliverTo(*receiverWire, rtc::byte{SCTP_SHUTDOWN_COMPLETE});
+        }, "SCTP peer did not send SHUTDOWN_COMPLETE");
+    } else {
+        // Deliver SHUTDOWN without returning any acknowledgements for the queued message.
+        exchangeUntil([&] { return initiatorWire->deliverTo(*receiverWire, rtc::byte{SCTP_SHUTDOWN}); },
+            "SCTP peer did not send SHUTDOWN");
+    }
+    require(receiver->state() == State::Connected, "SCTP has yet to notify the transport of the close");
+    bool refused = false;
+    try {
+        receiver->send(rtc::make_message(1));
+    } catch (const std::runtime_error &) {
+        refused = true;
+    }
+    require(refused, "remote SHUTDOWN must refuse a new send");
+    require(receiver->closeReason() == CloseReason::RemoteShutdown,
+        "refused send must report remote shutdown before the close notification");
+
+    if (completeHandshakeBeforeSend)
+        releaseReceive.set_value();
+
+    exchangeUntil([&] {
+        exchange();
+        return receiver->state() == State::Disconnected;
+    }, "SCTP shutdown did not complete");
+    require(receiver->closeReason() == CloseReason::RemoteShutdown,
+        "completed shutdown must report the same close reason");
+    receiver->onRecv(nullptr);
+}
+
 int main() {
     checkDisconnectedSend();
+    checkSendDuringRemoteShutdown(false);
+    checkSendDuringRemoteShutdown(true);
     require(juice_mux_listen("127.0.0.1", port, ignore, nullptr) == 0, "own endpoint");
     {
         auto [pc, dc] = peer("oldCloseUfrag");
