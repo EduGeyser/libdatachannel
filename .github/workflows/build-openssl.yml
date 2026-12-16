@@ -19,13 +19,17 @@ jobs:
       run: sudo apt update && sudo apt install libssl-dev libsrtp2-dev
 
     - name: cmake
-      run: cmake -B build -DUSE_GNUTLS=0 -DUSE_SYSTEM_SRTP=1 -DWARNINGS_AS_ERRORS=1
+      run: cmake -B build -DUSE_GNUTLS=0 -DUSE_SYSTEM_SRTP=1 -DWARNINGS_AS_ERRORS=1 -DTRANSPORT_TEARDOWN_TESTS=ON -DICE_UDP_MUX_TESTS=ON -DPENDING_MUX_TESTS=ON -DENABLE_LOCALHOST_ADDRESS=ON
 
     - name: make
-      run: (cd build; make -j2)
+      run: |
+        cmake --build build -j2
+        cmake --build build --target transport-teardown-test ice-udp-mux-pending-test mux-pending-test mux-pending-lifetime-test mux-authentication-test ice-attribute-limits-test -j2
 
     - name: test
-      run: ./build/tests
+      run: |
+        ./build/tests
+        ctest --test-dir build --output-on-failure
 
   build-macos:
     runs-on: macos-latest

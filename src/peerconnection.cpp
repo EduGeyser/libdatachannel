@@ -39,13 +39,32 @@ PeerConnection::PeerConnection(Configuration config)
 
 PeerConnection::~PeerConnection() {
 	try {
+		impl()->setCloseReason(CloseReason::Local);
 		impl()->remoteClose();
 	} catch (const std::exception &e) {
 		PLOG_ERROR << e.what();
 	}
 }
 
-void PeerConnection::close() { impl()->close(); }
+void PeerConnection::close() {
+	impl()->setCloseReason(CloseReason::Local);
+	impl()->close();
+}
+
+bool PeerConnection::closeAndWait(std::chrono::milliseconds timeout) {
+	impl()->setCloseReason(CloseReason::Local);
+	return impl()->closeAndWait(timeout);
+}
+
+std::shared_future<void> PeerConnection::closeAsync() {
+	impl()->setCloseReason(CloseReason::Local);
+	return impl()->closeAsync();
+}
+
+void PeerConnection::closeAsync(std::function<void()> callback) {
+	impl()->setCloseReason(CloseReason::Local);
+	impl()->closeAsync(std::move(callback));
+}
 
 const Configuration *PeerConnection::config() const { return &impl()->config; }
 
@@ -60,6 +79,8 @@ PeerConnection::GatheringState PeerConnection::gatheringState() const {
 PeerConnection::SignalingState PeerConnection::signalingState() const {
 	return impl()->signalingState;
 }
+
+PeerConnection::CloseReason PeerConnection::closeReason() const { return impl()->closeReason(); }
 
 bool PeerConnection::negotiationNeeded() const {
 	return impl()->negotiationNeeded();
@@ -383,6 +404,11 @@ void PeerConnection::onGatheringStateChange(std::function<void(GatheringState st
 	impl()->gatheringStateChangeCallback = callback;
 }
 
+void PeerConnection::onSelectedCandidatePairChange(
+    std::function<void(Candidate local, Candidate remote)> callback) {
+	impl()->selectedCandidatePairChangeCallback = callback;
+}
+
 void PeerConnection::onSignalingStateChange(std::function<void(SignalingState state)> callback) {
 	impl()->signalingStateChangeCallback = callback;
 }
@@ -412,6 +438,11 @@ size_t PeerConnection::bytesReceived() {
 optional<std::chrono::milliseconds> PeerConnection::rtt() {
 	auto sctpTransport = impl()->getSctpTransport();
 	return sctpTransport ? sctpTransport->rtt() : nullopt;
+}
+
+optional<SctpStats> PeerConnection::sctpStats() {
+	auto sctpTransport = impl()->getSctpTransport();
+	return sctpTransport ? sctpTransport->stats() : nullopt;
 }
 
 CertificateFingerprint PeerConnection::remoteFingerprint() {

@@ -103,6 +103,16 @@ typedef enum {
 	RTC_SIGNALING_HAVE_REMOTE_PRANSWER = 4,
 } rtcSignalingState;
 
+typedef enum {
+	RTC_CLOSE_REASON_NONE = 0,             // Still open
+	RTC_CLOSE_REASON_LOCAL = 1,            // Closed by this side
+	RTC_CLOSE_REASON_REMOTE_SHUTDOWN = 2,  // The remote shut SCTP or DTLS down
+	RTC_CLOSE_REASON_REMOTE_ABORT = 3,     // The remote aborted the SCTP association
+	RTC_CLOSE_REASON_SCTP_TIMEOUT = 4,     // The remote stopped answering SCTP, handshake included
+	RTC_CLOSE_REASON_ICE_FAILED = 5,       // ICE lost connectivity to the remote
+	RTC_CLOSE_REASON_TRANSPORT_FAILED = 6  // A transport failed otherwise, or could not start
+} rtcCloseReason;
+
 typedef enum { // Don't change, it must match plog severity
 	RTC_LOG_NONE = 0,
 	RTC_LOG_FATAL = 1,
@@ -159,6 +169,9 @@ typedef void(RTC_API *rtcCandidateCallbackFunc)(int pc, const char *cand, const 
 typedef void(RTC_API *rtcStateChangeCallbackFunc)(int pc, rtcState state, void *ptr);
 typedef void(RTC_API *rtcIceStateChangeCallbackFunc)(int pc, rtcIceState state, void *ptr);
 typedef void(RTC_API *rtcGatheringStateCallbackFunc)(int pc, rtcGatheringState state, void *ptr);
+// local and remote are candidates, as rtcGetSelectedCandidatePair writes them
+typedef void(RTC_API *rtcSelectedCandidatePairCallbackFunc)(int pc, const char *local,
+                                                            const char *remote, void *ptr);
 typedef void(RTC_API *rtcSignalingStateCallbackFunc)(int pc, rtcSignalingState state, void *ptr);
 typedef void(RTC_API *rtcDataChannelCallbackFunc)(int pc, int dc, void *ptr);
 typedef void(RTC_API *rtcTrackCallbackFunc)(int pc, int tr, void *ptr);
@@ -207,11 +220,14 @@ typedef struct {
 	bool enableIceUdpMux; // libjuice only
 	bool disableAutoNegotiation;
 	bool forceMediaTransport;
-	uint16_t portRangeBegin; // 0 means automatic
-	uint16_t portRangeEnd;   // 0 means automatic
+	int portRangeBegin;      // 0 means automatic, otherwise 1-65535
+	int portRangeEnd;        // 0 means automatic, otherwise 1-65535
 	int mtu;                 // <= 0 means automatic
 	int maxMessageSize;      // <= 0 means default
 	bool disableFingerprintVerification;
+	bool manualDataChannelDscp;
+	int dataChannelDscp; // 0-63, ignored if manualDataChannelDscp is false (default AF11, DSCP 10)
+	bool iceUdpMuxDirect; // libjuice only, skip a pending listener's admission
 } rtcConfiguration;
 
 typedef struct {
@@ -219,8 +235,134 @@ typedef struct {
 	const char *icePwd;
 } rtcLocalDescriptionInit;
 
+// Incoming ICE UDP requests (libjuice backend only).
+typedef struct {
+	const char *bindAddress;
+	uint16_t port;
+	unsigned int maxPendingRequests; // 0 = 256, maximum 4096
+	unsigned int requestTimeoutMs;   // 0 = 5000, maximum 30000
+} rtcIceUdpMuxListenerConfiguration;
+
+typedef struct {
+	uint64_t id;
+	const char *localUfrag;
+	const char *remoteUfrag;
+	const char *remoteAddress;
+	uint16_t remotePort;
+} rtcIceUdpMuxRequest;
+
+typedef struct {
+	uint64_t received;
+	uint64_t rejected;
+	uint64_t notifications;
+	uint64_t duplicates;
+	unsigned int agents;
+	unsigned int mappedTuples;
+	unsigned int pendingRequests;
+} rtcIceUdpMuxListenerStats;
+
+typedef struct {
+	const char *ufragPrefix;
+	const void *secret;
+	int secretSize;
+} rtcIceUdpMuxAdmissionKey;
+
+// A key's password is BASE64(HMAC-SHA256(secret, context || local ufrag)[0..24]).
+typedef struct {
+	const void *context;
+	int contextSize;
+	const rtcIceUdpMuxAdmissionKey *keys;
+	int keysCount;
+} rtcIceUdpMuxAdmission;
+
+// Metadata is borrowed for this callback only. Copy it before queuing work.
+// The callback runs outside the UDP receive lock. It may reject requests, but
+// must not delete the listener. Deletion waits for callbacks to return.
+typedef void(RTC_API *rtcIceUdpMuxRequestCallbackFunc)(int listener,
+	const rtcIceUdpMuxRequest *request, void *ptr);
+
+RTC_C_EXPORT int rtcCreateIceUdpMuxListener(const rtcIceUdpMuxListenerConfiguration *config,
+	rtcIceUdpMuxRequestCallbackFunc cb, void *ptr); // returns listener id
+RTC_C_EXPORT int rtcDeleteIceUdpMuxListener(int listener);
+// Verify STUN authentication, then create and configure the peer without
+// receiving packets. Install peer callbacks before accepting. On every return,
+// *pc >= 0 belongs to the caller, including configuration failures; close and
+// delete it normally. *pc is -1 when no peer was created.
+RTC_C_EXPORT int rtcPrepareIceUdpMuxPeer(int listener, uint64_t requestId,
+	const rtcConfiguration *config, const char *remoteSdp,
+	const rtcLocalDescriptionInit *localInit, int *pc);
+RTC_C_EXPORT int rtcAcceptIceUdpMuxPeer(int listener, uint64_t requestId, int pc);
+// Authenticate and attach another source tuple to an existing peer. Its local
+// credentials and remote identity are retained; failure never closes the peer.
+RTC_C_EXPORT int rtcAttachIceUdpMuxPeer(int listener, uint64_t requestId, int pc);
+RTC_C_EXPORT int rtcRejectIceUdpMuxRequest(int listener, uint64_t requestId);
+RTC_C_EXPORT int rtcGetIceUdpMuxListenerStats(int listener, rtcIceUdpMuxListenerStats *stats);
+// Drop requests that neither a key nor a registered peer authenticates, natively and before
+// any callback. Secrets are copied. NULL holds every request again.
+RTC_C_EXPORT int rtcSetIceUdpMuxAdmission(int listener, const rtcIceUdpMuxAdmission *admission);
+// Read a PROXY protocol v2 header from these relays (numeric addresses or CIDR ranges) on a shared
+// ICE UDP port, for listeners and peers alike. Replies go back through the relay, and nothing else
+// leaves straight but STUN server lookups. Other incoming datagrams are dropped except STUN
+// responses to the port's own requests. The port stays bound until a count of 0 clears it, or
+// rtcCleanup once no peer connection is left.
+RTC_C_EXPORT int rtcSetIceUdpMuxProxyProtocol(const char *bindAddress, uint16_t port,
+	const char *const *proxies, int count);
+// The relay a client comes through on such a port, as "address:port", by the numeric client
+// address and port its header declared. RTC_ERR_NOT_AVAIL when no relay speaks for it.
+RTC_C_EXPORT int rtcGetIceUdpMuxProxyRelay(const char *bindAddress, uint16_t port,
+	const char *clientAddress, uint16_t clientPort, char *buffer, int size);
+
+// Persistent STUN monitoring on a shared UDP socket, with no ICE peer (libjuice only).
+typedef struct {
+	const char *bindAddress; // Must exactly match the listener/peer's configured bind address
+	uint16_t localPort;     // Explicit shared port required
+	const char *serverHost;
+	uint16_t serverPort;
+} rtcStunUdpMuxMonitorConfiguration;
+
+typedef enum {
+	RTC_STUN_BINDING_PENDING = 0,
+	RTC_STUN_BINDING_SUCCEEDED = 1,
+	RTC_STUN_BINDING_FAILED = 2
+} rtcStunBindingState;
+
+#define RTC_STUN_ADDRESS_MAX_LENGTH 64
+typedef struct {
+	char serverAddress[RTC_STUN_ADDRESS_MAX_LENGTH];
+	uint16_t serverPort;
+	char mappedAddress[RTC_STUN_ADDRESS_MAX_LENGTH];
+	uint16_t mappedPort;
+	rtcStunBindingState state;
+	uint64_t successfulResponses;
+	uint64_t failedTransactions;
+	uint64_t mappingRevision;
+	uint64_t lastSuccessAgeMs; // UINT64_MAX before any successful observation
+} rtcStunBinding;
+
+RTC_C_EXPORT int rtcCreateStunUdpMuxMonitor(const rtcStunUdpMuxMonitorConfiguration *config);
+// Prefer this factory when an listener already owns the shared UDP socket.
+RTC_C_EXPORT int rtcCreateIceUdpMuxStunMonitor(int listener, const char *serverHost, uint16_t serverPort);
+RTC_C_EXPORT int rtcDeleteStunUdpMuxMonitor(int monitor);
+// Copies owned strings/counters/age atomically per resolved server. Reading sends
+// no packets. Returns RTC_ERR_NOT_AVAIL for an unresolved/nonexistent server index.
+RTC_C_EXPORT int rtcGetStunUdpMuxBinding(int monitor, unsigned int index, rtcStunBinding *binding);
+
 RTC_C_EXPORT int rtcCreatePeerConnection(const rtcConfiguration *config); // returns pc id
+#ifdef RTC_ENABLE_TEST_DIAGNOSTICS
+// Test-only native peer construction counter, including incoming peers and
+// constructor failures. It does not count live peers.
+RTC_C_EXPORT uint64_t rtcGetPeerConnectionCreationAttempts(void);
+#endif
 RTC_C_EXPORT int rtcClosePeerConnection(int pc);
+// Initiate closure and notify once, after final transport destruction, on a worker
+// outside transport locks. Keep ptr and the caller-owned handle until notification.
+// cb may delete the peer. This never waits for teardown and is callback-safe.
+typedef void(RTC_API *rtcPeerConnectionClosedCallbackFunc)(int pc, void *ptr);
+RTC_C_EXPORT int rtcClosePeerConnectionAsync(int pc, rtcPeerConnectionClosedCallbackFunc cb, void *ptr);
+// Owner threads only: never wait from a native callback or teardown thread.
+// Timeout (1..30000 ms) leaves the handle owned by the caller. Success means
+// every transport has been destroyed, including externally retained references.
+RTC_C_EXPORT int rtcClosePeerConnectionAndWait(int pc, int timeoutMs);
 RTC_C_EXPORT int rtcDeletePeerConnection(int pc);
 
 RTC_C_EXPORT int rtcSetLocalDescriptionCallback(int pc, rtcDescriptionCallbackFunc cb);
@@ -228,6 +370,9 @@ RTC_C_EXPORT int rtcSetLocalCandidateCallback(int pc, rtcCandidateCallbackFunc c
 RTC_C_EXPORT int rtcSetStateChangeCallback(int pc, rtcStateChangeCallbackFunc cb);
 RTC_C_EXPORT int rtcSetIceStateChangeCallback(int pc, rtcIceStateChangeCallbackFunc cb);
 RTC_C_EXPORT int rtcSetGatheringStateChangeCallback(int pc, rtcGatheringStateCallbackFunc cb);
+// Called each time ICE selects another pair, including a renomination after the connection is up
+RTC_C_EXPORT int rtcSetSelectedCandidatePairChangeCallback(int pc,
+                                                           rtcSelectedCandidatePairCallbackFunc cb);
 RTC_C_EXPORT int rtcSetSignalingStateChangeCallback(int pc, rtcSignalingStateCallbackFunc cb);
 
 RTC_C_EXPORT int rtcSetLocalDescription(int pc, const char *type); // type may be NULL
@@ -256,6 +401,32 @@ RTC_C_EXPORT bool rtcIsNegotiationNeeded(int pc);
 
 RTC_C_EXPORT int rtcGetMaxDataChannelStream(int pc);
 RTC_C_EXPORT int rtcGetRemoteMaxMessageSize(int pc);
+
+// Round trip time of the SCTP association in milliseconds, RTC_ERR_NOT_AVAIL until it reports one
+RTC_C_EXPORT int rtcGetRtt(int pc);
+
+typedef struct {
+	int rtt;                        // Smoothed round trip time in ms, 0 until sampled or under 1 ms
+	int rto;                        // Retransmission timeout in milliseconds
+	unsigned int congestionWindow;  // Bytes
+	unsigned int peerReceiveWindow; // Bytes
+	unsigned int unackedChunks;     // DATA chunks sent and not acknowledged yet
+	unsigned int pendingChunks;     // Received chunks waiting for reassembly or ordering
+	unsigned int dataTimeouts;      // Retransmission timer expiries since the association started
+	unsigned int sendQueueBytes;    // Accepted for sending and not acknowledged yet, sent or not
+	unsigned int sendBufferSize;    // Bytes the send queue may hold before sending would block
+	unsigned int receiveQueueBytes; // Received bytes waiting for reassembly or ordering
+	unsigned int fastRetransmits;   // Packets sent by fast retransmit, after gap reports
+	unsigned int retransmittedChunks; // DATA chunks sent again, by fast retransmit or timeout
+	unsigned int gapSacks;          // SACKs received that reported gaps
+	unsigned int duplicateTsnsReceived; // DATA chunks received that had arrived already
+} rtcSctpStats;
+
+// State of the SCTP association, RTC_ERR_NOT_AVAIL until it is connected
+RTC_C_EXPORT int rtcGetSctpStats(int pc, rtcSctpStats *stats);
+
+// Why the peer connection closed or is closing, as an rtcCloseReason
+RTC_C_EXPORT int rtcGetCloseReason(int pc);
 
 // DataChannel, Track, and WebSocket common API
 
@@ -577,6 +748,9 @@ typedef struct {
 	int initialRetransmitTimeoutMs; // in milliseconds, <= 0 means optimized default
 	int maxRetransmitAttempts;      // number of retransmissions, <= 0 means optimized default
 	int heartbeatIntervalMs;        // in milliseconds, <= 0 means optimized default
+	// Whether max burst shrinks cwnd to what is in flight plus maxBurst MTUs whenever the sender has
+	// less in flight than cwnd allows, rather than only limiting each burst: > 0 yes, < 0 no, 0 default (yes)
+	int cwndBasedMaxBurst;
 } rtcSctpSettings;
 
 // Note: SCTP settings apply to newly-created PeerConnections only

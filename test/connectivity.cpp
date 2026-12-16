@@ -13,6 +13,7 @@
 #include <chrono>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 
@@ -39,6 +40,10 @@ TestResult test_connectivity(bool signal_wrong_fingerprint) {
 	config1.mtu = 1500;
 	// Custom max message size
 	config1.maxMessageSize = CUSTOM_MAX_MESSAGE_SIZE;
+
+	// Outlives pc1, whose callback writes it
+	std::mutex reportedMutex;
+	string reportedLocal1, reportedRemote1;
 
 	PeerConnection pc1(config1);
 
@@ -85,6 +90,13 @@ TestResult test_connectivity(bool signal_wrong_fingerprint) {
 
 	pc1.onSignalingStateChange([](PeerConnection::SignalingState state) {
 		cout << "Signaling state 1: " << state << endl;
+	});
+
+	pc1.onSelectedCandidatePairChange([&](Candidate local, Candidate remote) {
+		cout << "Selected pair 1: " << local << " -> " << remote << endl;
+		std::lock_guard lock(reportedMutex);
+		reportedLocal1 = string(local);
+		reportedRemote1 = string(remote);
 	});
 
 	pc2.onLocalDescription([&pc1](Description sdp) {
@@ -203,6 +215,10 @@ TestResult test_connectivity(bool signal_wrong_fingerprint) {
 	if (pc1.getSelectedCandidatePair(&local, &remote)) {
 		cout << "Local candidate 1:  " << local << endl;
 		cout << "Remote candidate 1: " << remote << endl;
+
+		std::lock_guard lock(reportedMutex);
+		if (string(local) != reportedLocal1 || string(remote) != reportedRemote1)
+			return TestResult(false, "Selected candidate pair was not reported");
 	}
 	if (pc2.getSelectedCandidatePair(&local, &remote)) {
 		cout << "Local candidate 2:  " << local << endl;

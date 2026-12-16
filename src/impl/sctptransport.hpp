@@ -14,6 +14,7 @@
 #include "global.hpp"
 #include "processor.hpp"
 #include "queue.hpp"
+#include "rtc/peerconnection.hpp"
 #include "transport.hpp"
 
 #include <condition_variable>
@@ -59,6 +60,10 @@ public:
 	size_t bytesSent();
 	size_t bytesReceived();
 	optional<std::chrono::milliseconds> rtt();
+	optional<SctpStats> stats();
+
+	// Why the association ended, empty while it is up or when it ended with the layer below
+	optional<rtc::PeerConnection::CloseReason> closeReason() const;
 
 private:
 	// Order seems wrong but these are the actual values
@@ -97,9 +102,11 @@ private:
 	void processNotification(const union sctp_notification *notify, size_t len);
 
 	const size_t mMaxMessageSize;
+	const unsigned int mDscp;
 	const Ports mPorts;
 	struct socket *mSock;
 	std::optional<uint16_t> mNegotiatedStreamsCount;
+	std::atomic<bool> mShutdownComplete = false;
 
 	Processor mProcessor;
 	std::atomic<int> mPendingRecvCount = 0;
@@ -109,7 +116,7 @@ private:
 	Queue<message_ptr> mSendQueue;
 	bool mSendShutdown = false;
 	std::map<uint16_t, size_t> mBufferedAmount;
-	amount_callback mBufferedAmountCallback;
+	synchronized_callback<uint16_t, size_t> mBufferedAmountCallback;
 
 	std::mutex mWriteMutex;
 	std::condition_variable mWrittenCondition;

@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   release:
+    if: github.repository == 'paullouisageneau/libdatachannel'
     name: Release
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
