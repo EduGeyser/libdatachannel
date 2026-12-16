@@ -90,6 +90,14 @@ public:
 	IceUdpMuxListener(uint16_t port, optional<string> bindAddress = nullopt);
 	// Retain incoming requests until accepted, rejected, or expired. The callback
 	// runs outside the UDP receive lock; queue slow work on an application executor.
+	// With sharedEndpoint enabled, bind the local addresses with bindEndpointAddress()
+	// and enable holding unknown checks with configureEndpoint(). To accept a check,
+	// create a peer with enableIceUdpMux, iceUdpMuxDirect and disableAutoNegotiation,
+	// the listener's bindAddress, and both port range endpoints set to the listener port.
+	// Apply the matching remote description and pass the matching local ufrag and password
+	// to setLocalDescription().
+	// ICE gathering registers the peer and libjuice replays matching, authenticated checks
+	// automatically. Pass the request ID to reject() to reject a check.
 	IceUdpMuxListener(IceUdpMuxListenerConfiguration config,
 	                  std::function<void(IceUdpMuxRequest)> callback);
 	~IceUdpMuxListener();
@@ -100,7 +108,8 @@ public:
 
 	void OnUnhandledStunRequest(std::function<void(IceUdpMuxRequest)> callback);
 
-	// Verify the retained STUN request before allocating a peer. The returned peer
+	// For a non-shared pending listener, use prepare() then accept() for a new peer
+	// or attach() for an existing peer. Prepare verifies STUN before allocating a peer, which
 	// does not receive packets until accept(). Install callbacks before accepting.
 	// If configuration throws after allocation, peer still belongs to the caller
 	// and must be closed. A request can be prepared only once.

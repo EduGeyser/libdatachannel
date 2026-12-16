@@ -296,13 +296,21 @@ add_library(datachannel
 	${LIBDATACHANNEL_IMPL_HEADERS})
 set_target_properties(datachannel PROPERTIES
 	VERSION ${PROJECT_VERSION}
-	SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
 	CXX_STANDARD 17
 	CXX_VISIBILITY_PRESET default)
-if(APPLE)
+if(BUILD_SHARED_LIBS)
+	# The fork extends public C and C++ structs. Keep its shared library ABI
+	# distinct from upstream and from earlier builds of the fork.
+	set(LIBDATACHANNEL_ABI_VERSION 1)
 	set_target_properties(datachannel PROPERTIES
-		VERSION ${PROJECT_VERSION_MAJOR}
-		SOVERSION ${PROJECT_VERSION_MAJOR})
+		OUTPUT_NAME datachannel-edugeyser
+		SOVERSION ${LIBDATACHANNEL_ABI_VERSION})
+	if(APPLE)
+		set_target_properties(datachannel PROPERTIES VERSION ${LIBDATACHANNEL_ABI_VERSION})
+	elseif(WIN32)
+		set_target_properties(datachannel PROPERTIES
+			RUNTIME_OUTPUT_NAME datachannel-edugeyser-${LIBDATACHANNEL_ABI_VERSION})
+	endif()
 endif()
 
 add_library(datachannel-static STATIC EXCLUDE_FROM_ALL
@@ -498,9 +506,56 @@ else()
 	target_compile_definitions(datachannel PRIVATE USE_NICE=0)
 	target_compile_definitions(datachannel-static PRIVATE USE_NICE=0)
 	if(USE_SYSTEM_JUICE)
-		find_package(LibJuice 1.7.0 REQUIRED)
-		target_compile_definitions(datachannel PRIVATE RTC_SYSTEM_JUICE=1)
-		target_compile_definitions(datachannel-static PRIVATE RTC_SYSTEM_JUICE=1)
+		if(NOT JUICE_INCLUDE_DIR AND NOT JUICE_LIBRARY)
+			find_package(LibJuice 1.7.0 CONFIG QUIET)
+		endif()
+		if(NOT TARGET LibJuice::LibJuice)
+			find_package(LibJuice REQUIRED MODULE)
+		endif()
+		include(CMakePushCheckState)
+		include(CheckCXXSourceCompiles)
+		cmake_push_check_state(RESET)
+		set(CMAKE_REQUIRED_LIBRARIES LibJuice::LibJuice)
+		# Recheck if the selected package changes in an existing build directory.
+		unset(RTC_LIBJUICE_HAS_REQUIRED_API CACHE)
+		check_cxx_source_compiles([=[
+			#include <juice/juice.h>
+			static_assert(JUICE_MAX_TURN_SERVERS_COUNT > 0, "LibJuice must declare its TURN server limit");
+			int main() {
+				juice_config_t config = {};
+				config.mux_direct = true;
+				config.cb_selected_pair_changed = nullptr;
+				juice_agent_t *agent = juice_create(&config);
+				juice_turn_server_t turn = {};
+				juice_stun_binding_t binding = {};
+				juice_mux_pending_config_t pending = {};
+				pending.shared_endpoint = true;
+				juice_mux_stats_t stats = {};
+				juice_set_candidate_addresses(agent, false, nullptr, 0);
+				juice_get_selected_rtt(agent);
+				juice_add_turn_server_with_transport(agent, &turn, JUICE_TURN_TRANSPORT_TLS);
+				juice_set_stun_monitoring(agent, true);
+				juice_get_stun_binding(agent, 0, &binding);
+				juice_mux_listen_pending(nullptr, 0, &pending, nullptr, nullptr);
+				juice_mux_verify_request(nullptr, 0, 0, nullptr);
+				juice_mux_attach_request(nullptr, 0, 0, agent);
+				juice_mux_reject_request(nullptr, 0, 0);
+				juice_mux_bind_endpoint(0, nullptr, nullptr, 0);
+				juice_mux_configure_endpoint(0, 0, 0, false);
+				juice_mux_get_stats(nullptr, 0, &stats);
+				juice_mux_set_admission(nullptr, 0, nullptr);
+				juice_mux_set_proxy_protocol(nullptr, 0, nullptr, 0);
+				juice_mux_get_proxy_relay(nullptr, 0, nullptr, 0, nullptr, 0);
+				juice_destroy(agent);
+				return 0;
+			}
+		]=] RTC_LIBJUICE_HAS_REQUIRED_API)
+		cmake_pop_check_state()
+		if(NOT RTC_LIBJUICE_HAS_REQUIRED_API)
+			message(FATAL_ERROR "USE_SYSTEM_JUICE requires LibJuice with the EduGeyser ICE mux, "
+				"STUN monitoring, and TURN transport APIs. Install a compatible LibJuice "
+				"or set USE_SYSTEM_JUICE=OFF to build the bundled version.")
+		endif()
 		target_link_libraries(datachannel PRIVATE LibJuice::LibJuice)
 		target_link_libraries(datachannel-static PRIVATE LibJuice::LibJuice)
 	else()
@@ -514,8 +569,6 @@ else()
 		if(INSTALL_DEPS_LIBS)
 			install(TARGETS juice EXPORT LibDataChannelTargets)
 		endif()
-		target_compile_definitions(datachannel PRIVATE RTC_SYSTEM_JUICE=0)
-		target_compile_definitions(datachannel-static PRIVATE RTC_SYSTEM_JUICE=0)
 		target_link_libraries(datachannel PRIVATE LibJuice::LibJuice)
 		target_link_libraries(datachannel-static PRIVATE LibJuice::LibJuiceStatic)
 	endif()

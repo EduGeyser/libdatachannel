@@ -290,13 +290,22 @@ typedef struct {
 typedef void(RTC_API *rtcIceUdpMuxRequestCallbackFunc)(int listener,
 	const rtcIceUdpMuxRequest *request, void *ptr);
 
+// For sharedEndpoint=true, use rtcBindIceUdpMuxEndpointAddress to bind each local address
+// and rtcConfigureIceUdpMuxEndpoint to hold unknown checks. To accept a check, create a peer
+// with enableIceUdpMux, iceUdpMuxDirect and disableAutoNegotiation, the listener's bindAddress,
+// and both port range endpoints set to the listener port. Apply the matching remote SDP and
+// use rtcSetLocalDescriptionEx with the matching local ufrag and password. ICE gathering
+// registers the peer and libjuice replays matching, authenticated checks automatically.
+// Use rtcRejectIceUdpMuxRequest with the request ID to reject a check.
 RTC_C_EXPORT int rtcCreateIceUdpMuxListener(const rtcIceUdpMuxListenerConfiguration *config,
 	rtcIceUdpMuxRequestCallbackFunc cb, void *ptr); // returns listener id
 RTC_C_EXPORT int rtcDeleteIceUdpMuxListener(int listener);
-// Verify STUN authentication, then create and configure the peer without
-// receiving packets. Install peer callbacks before accepting. On every return,
-// *pc >= 0 belongs to the caller, including configuration failures; close and
-// delete it normally. *pc is -1 when no peer was created.
+
+// For sharedEndpoint=false, use prepare then accept for a new peer, or attach for an
+// existing peer. Prepare verifies STUN authentication and configures the peer before
+// it receives packets. Install peer callbacks before accepting. On every return, *pc >= 0
+// belongs to the caller, including configuration failures. Close and delete it normally.
+// *pc is -1 when no peer was created.
 RTC_C_EXPORT int rtcPrepareIceUdpMuxPeer(int listener, uint64_t requestId,
 	const rtcConfiguration *config, const char *remoteSdp,
 	const rtcLocalDescriptionInit *localInit, int *pc);

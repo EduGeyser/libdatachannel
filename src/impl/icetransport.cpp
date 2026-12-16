@@ -60,12 +60,6 @@ optional<std::chrono::milliseconds> IceTransport::selectedRtt() const {
 
 #if !USE_NICE // libjuice
 
-#if RTC_SYSTEM_JUICE
-const int MAX_TURN_SERVERS_COUNT = 2;
-#else
-const int MAX_TURN_SERVERS_COUNT = JUICE_MAX_TURN_SERVERS_COUNT;
-#endif
-
 void IceTransport::Init() {
 	// Dummy
 }
@@ -194,36 +188,33 @@ void IceTransport::addIceServer(IceServer server) {
 		return;
 	}
 
-	if (mTurnServersAdded >= MAX_TURN_SERVERS_COUNT)
+	if (mTurnServersAdded >= JUICE_MAX_TURN_SERVERS_COUNT)
 		return;
 
 	if (server.port == 0)
 		server.port = server.relayType == IceServer::RelayType::TurnTls ? 5349 : 3478;
 
-	PLOG_INFO << "Using TURN server \"" << server.hostname << ":" << server.port << "\"";
 	juice_turn_server_t turn_server = {};
 	turn_server.host = server.hostname.c_str();
 	turn_server.username = server.username.c_str();
 	turn_server.password = server.password.c_str();
 	turn_server.port = server.port;
 
-#if RTC_SYSTEM_JUICE
-	if (server.relayType != IceServer::RelayType::TurnUdp)
-		throw std::runtime_error("TURN TCP and TLS require the bundled libjuice");
-	int result = juice_add_turn_server(mAgent.get(), &turn_server);
-#else
 	juice_turn_transport_t transport = JUICE_TURN_TRANSPORT_UDP;
 	if (server.relayType == IceServer::RelayType::TurnTcp)
 		transport = JUICE_TURN_TRANSPORT_TCP;
 	else if (server.relayType == IceServer::RelayType::TurnTls)
 		transport = JUICE_TURN_TRANSPORT_TLS;
 	int result = juice_add_turn_server_with_transport(mAgent.get(), &turn_server, transport);
-	if (result == JUICE_ERR_NOT_AVAIL)
-		throw std::runtime_error("TURN TLS support was disabled when building libjuice");
-#endif
-	if (result != 0)
+	if (transport == JUICE_TURN_TRANSPORT_TLS && result == JUICE_ERR_NOT_AVAIL) {
+		PLOG_WARNING << "Skipping TURN TLS server \"" << server.hostname << ":" << server.port
+		             << "\": TLS support is disabled in libjuice";
+		return;
+	}
+	if (result != JUICE_ERR_SUCCESS)
 		throw std::runtime_error("Failed to add TURN server");
 
+	PLOG_INFO << "Using TURN server \"" << server.hostname << ":" << server.port << "\"";
 	++mTurnServersAdded;
 }
 

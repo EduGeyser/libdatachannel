@@ -37,6 +37,23 @@ TestResult test_turn_url_transport() {
 	}
 }
 
+TestResult test_turn_tls_fallback() {
+	Configuration config;
+	config.disableAutoNegotiation = true;
+	config.iceServers.emplace_back("turns:user:password@127.0.0.1:9?transport=tcp");
+	config.iceServers.emplace_back("turn:user:password@127.0.0.1:9?transport=udp");
+
+	try {
+		PeerConnection peer(config);
+		auto channel = peer.createDataChannel("turn fallback");
+		peer.setLocalDescription();
+		return TestResult(peer.gatheringState() != PeerConnection::GatheringState::New,
+		                  "ICE gathering did not start with mixed TURN transports");
+	} catch (const std::exception &e) {
+		return TestResult(false, e.what());
+	}
+}
+
 TestResult test_turn_connectivity() {
 	InitLogger(LogLevel::Debug);
 

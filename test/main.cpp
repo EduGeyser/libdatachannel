@@ -35,6 +35,7 @@ TestResult test_simulcast_sdp_generation();
 TestResult test_simulcast_sdp_parsing();
 TestResult test_turn_connectivity();
 TestResult test_turn_url_transport();
+TestResult test_turn_tls_fallback();
 TestResult test_track();
 TestResult test_video_layers_allocation();
 TestResult test_fir_sdp();
@@ -100,6 +101,9 @@ static const vector<Test> tests = {
     Test("WebRTC remote candidate after close", test_remote_candidate_after_close),
     Test("pem", test_pem),
     Test("WebRTC TURN URL transport", test_turn_url_transport),
+#if !USE_NICE
+    Test("WebRTC ICE gathering with TLS and UDP TURN URLs", test_turn_tls_fallback),
+#endif
     // TODO: Temporarily disabled as the Open Relay TURN server is unreliable
     // Test("WebRTC TURN connectivity", test_turn_connectivity),
     Test("WebRTC negotiated DataChannel", test_negotiated),
@@ -186,5 +190,5 @@ int main(int argc, char **argv) {
 	        return -1;
 	    }
 	*/
-	return 0;
+	return failed_tests == 0 ? 0 : 1;
 }
