@@ -10,10 +10,15 @@
 #include "rtc.hpp"
 
 #include "impl/internals.hpp"
+#include "impl/peerconnection.hpp"
+#include "impl/utils.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <exception>
+#include <future>
+#include <limits>
 #include <mutex>
 #include <type_traits>
 #include <unordered_map>
@@ -25,21 +30,100 @@ using std::chrono::milliseconds;
 
 namespace {
 
-std::unordered_map<int, shared_ptr<PeerConnection>> peerConnectionMap;
-std::unordered_map<int, shared_ptr<DataChannel>> dataChannelMap;
-std::unordered_map<int, shared_ptr<Track>> trackMap;
+// Never destroyed, like Init and the thread pool. Destroying them at exit tore down the peers still
+// registered on whichever thread exited, while callback threads went on using them: a callback blocked in
+// its host, as in a halting JVM, kept a lock the teardown waited for, and the teardown read maps already
+// destroyed. rtcCleanup() still releases what they hold.
+auto &peerConnectionMap = *new std::unordered_map<int, shared_ptr<PeerConnection>>;
+auto &iceUdpMuxListenerMap = *new std::unordered_map<int, shared_ptr<IceUdpMuxListener>>;
+auto &stunUdpMuxMonitorMap = *new std::unordered_map<int, shared_ptr<StunUdpMuxMonitor>>;
+auto &dataChannelMap = *new std::unordered_map<int, shared_ptr<DataChannel>>;
+auto &trackMap = *new std::unordered_map<int, shared_ptr<Track>>;
 #if RTC_ENABLE_MEDIA
-std::unordered_map<int, shared_ptr<RtcpSrReporter>> rtcpSrReporterMap;
-std::unordered_map<int, shared_ptr<RtpPacketizationConfig>> rtpConfigMap;
-std::unordered_map<int, shared_ptr<RtcpReceivingSession>> rtcpReceivingSessionMap;
+auto &rtcpSrReporterMap = *new std::unordered_map<int, shared_ptr<RtcpSrReporter>>;
+auto &rtpConfigMap = *new std::unordered_map<int, shared_ptr<RtpPacketizationConfig>>;
+auto &rtcpReceivingSessionMap = *new std::unordered_map<int, shared_ptr<RtcpReceivingSession>>;
 #endif
 #if RTC_ENABLE_WEBSOCKET
-std::unordered_map<int, shared_ptr<WebSocket>> webSocketMap;
-std::unordered_map<int, shared_ptr<WebSocketServer>> webSocketServerMap;
+auto &webSocketMap = *new std::unordered_map<int, shared_ptr<WebSocket>>;
+auto &webSocketServerMap = *new std::unordered_map<int, shared_ptr<WebSocketServer>>;
 #endif
-std::unordered_map<int, void *> userPointerMap;
-std::mutex mutex;
+auto &userPointerMap = *new std::unordered_map<int, void *>;
+auto &mutex = *new std::mutex;
 int lastId = 0;
+
+Configuration convertConfiguration(const rtcConfiguration *config) {
+	if (!config)
+		throw std::invalid_argument("Peer configuration is required");
+	Configuration c;
+	for (int i = 0; i < config->iceServersCount; ++i)
+		c.iceServers.emplace_back(string(config->iceServers[i]));
+
+	if (config->proxyServer)
+		c.proxyServer.emplace(config->proxyServer);
+
+	if (config->bindAddress)
+		c.bindAddress = string(config->bindAddress);
+
+	if (config->portRangeBegin < 0 || config->portRangeBegin > 65535 ||
+	    config->portRangeEnd < 0 || config->portRangeEnd > 65535)
+		throw std::invalid_argument("Port range bounds must be between 0 and 65535");
+
+	if (config->portRangeBegin > 0 || config->portRangeEnd > 0) {
+		c.portRangeBegin = static_cast<uint16_t>(config->portRangeBegin);
+		c.portRangeEnd = static_cast<uint16_t>(config->portRangeEnd);
+	}
+
+	c.certificateType = static_cast<CertificateType>(config->certificateType);
+	if (config->certificatePemFile)
+		c.certificatePemFile = string(config->certificatePemFile);
+	if (config->keyPemFile)
+		c.keyPemFile = string(config->keyPemFile);
+	if (config->keyPemPass)
+		c.keyPemPass = string(config->keyPemPass);
+	c.iceTransportPolicy = static_cast<TransportPolicy>(config->iceTransportPolicy);
+	c.enableIceTcp = config->enableIceTcp;
+	c.enableIceUdpMux = config->enableIceUdpMux;
+	c.iceUdpMuxDirect = config->iceUdpMuxDirect;
+	c.disableAutoNegotiation = config->disableAutoNegotiation;
+	c.forceMediaTransport = config->forceMediaTransport;
+	c.disableFingerprintVerification = config->disableFingerprintVerification;
+
+	if (config->mtu > 0)
+		c.mtu = size_t(config->mtu);
+
+	if (config->maxMessageSize)
+		c.maxMessageSize = size_t(config->maxMessageSize);
+
+	if (config->manualDataChannelDscp) {
+		if (config->dataChannelDscp < 0 || config->dataChannelDscp > 63)
+			throw std::invalid_argument("Data Channel DSCP must be between 0 and 63");
+		c.dataChannelDscp = static_cast<unsigned int>(config->dataChannelDscp);
+	}
+
+	return c;
+}
+
+shared_ptr<IceUdpMuxListener> getIceUdpMuxListener(int id) {
+	std::lock_guard lock(mutex);
+	if (auto it = iceUdpMuxListenerMap.find(id); it != iceUdpMuxListenerMap.end())
+		return it->second;
+	throw std::invalid_argument("ICE UDP mux listener ID does not exist");
+}
+
+shared_ptr<StunUdpMuxMonitor> getStunUdpMuxMonitor(int id) {
+	std::lock_guard lock(mutex);
+	if (auto it = stunUdpMuxMonitorMap.find(id); it != stunUdpMuxMonitorMap.end())
+		return it->second;
+	throw std::invalid_argument("STUN UDP mux monitor ID does not exist");
+}
+
+int registerStunUdpMuxMonitor(shared_ptr<StunUdpMuxMonitor> monitor) {
+	std::lock_guard lock(mutex);
+	int id = ++lastId;
+	stunUdpMuxMonitorMap.emplace(id, std::move(monitor));
+	return id;
+}
 
 optional<void *> getUserPointer(int id) {
 	std::lock_guard lock(mutex);
@@ -127,8 +211,21 @@ void eraseTrack(int tr) {
 }
 
 size_t eraseAll() {
+	std::unordered_map<int, shared_ptr<IceUdpMuxListener>> listeners;
+	std::unordered_map<int, shared_ptr<StunUdpMuxMonitor>> monitors;
+	{
+		std::lock_guard lock(mutex);
+		listeners.swap(iceUdpMuxListenerMap);
+		monitors.swap(stunUdpMuxMonitorMap);
+	}
+	// Listener deletion waits for callbacks, which may themselves use the C API.
+	for (auto &[id, listener] : listeners)
+		listener->stop();
+	for (auto &[id, monitor] : monitors)
+		monitor->stop();
 	std::lock_guard lock(mutex);
-	size_t count = dataChannelMap.size() + trackMap.size() + peerConnectionMap.size();
+	size_t count = dataChannelMap.size() + trackMap.size() + peerConnectionMap.size() +
+	               listeners.size() + monitors.size();
 	dataChannelMap.clear();
 	trackMap.clear();
 	peerConnectionMap.clear();
@@ -410,44 +507,240 @@ void rtcSetUserPointer(int i, void *ptr) { setUserPointer(i, ptr); }
 
 void *rtcGetUserPointer(int i) { return getUserPointer(i).value_or(nullptr); }
 
+int rtcCreateIceUdpMuxListener(const rtcIceUdpMuxListenerConfiguration *config,
+                              rtcIceUdpMuxRequestCallbackFunc cb, void *ptr) {
+	return wrap([&] {
+		if (!config || !cb)
+			throw std::invalid_argument("Listener configuration and callback are required");
+		IceUdpMuxListenerConfiguration c;
+		c.port = config->port;
+		if (config->bindAddress)
+			c.bindAddress = config->bindAddress;
+		c.maxPendingRequests = config->maxPendingRequests;
+		c.requestTimeoutMs = config->requestTimeoutMs;
+		int id;
+		{
+			std::lock_guard lock(mutex);
+			id = ++lastId;
+		}
+		auto registered = std::make_shared<std::promise<void>>();
+		auto ready = registered->get_future().share();
+		auto listener = std::make_shared<IceUdpMuxListener>(std::move(c),
+		    [id, cb, ptr, ready](IceUdpMuxRequest request) {
+			    ready.wait(); // The handle must exist before callbacks can use it.
+			    rtcIceUdpMuxRequest metadata{request.id, request.localUfrag.c_str(),
+			        request.remoteUfrag.c_str(), request.remoteAddress.c_str(), request.remotePort};
+			    cb(id, &metadata, ptr);
+		    });
+		scope_guard releaseCallback([registered] { registered->set_value(); });
+		{
+			std::lock_guard lock(mutex);
+			iceUdpMuxListenerMap.emplace(id, std::move(listener));
+			userPointerMap.emplace(id, ptr);
+		}
+		return id;
+	});
+}
+
+int rtcDeleteIceUdpMuxListener(int listener) {
+	return wrap([&] {
+		auto owned = getIceUdpMuxListener(listener);
+		owned->stop();
+		std::lock_guard lock(mutex);
+		iceUdpMuxListenerMap.erase(listener);
+		userPointerMap.erase(listener);
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcCreateStunUdpMuxMonitor(const rtcStunUdpMuxMonitorConfiguration *config) {
+	return wrap([&] {
+		if (!config || !config->serverHost)
+			throw std::invalid_argument("STUN monitor configuration and host are required");
+		StunUdpMuxMonitorConfiguration c;
+		if (config->bindAddress) c.bindAddress = config->bindAddress;
+		c.localPort = config->localPort;
+		c.serverHost = config->serverHost;
+		c.serverPort = config->serverPort;
+		return registerStunUdpMuxMonitor(std::make_shared<StunUdpMuxMonitor>(std::move(c)));
+	});
+}
+
+int rtcCreateIceUdpMuxStunMonitor(int listener, const char *serverHost, uint16_t serverPort) {
+	return wrap([&] {
+		if (!serverHost)
+			throw std::invalid_argument("STUN server host is required");
+		return registerStunUdpMuxMonitor(getIceUdpMuxListener(listener)->monitorStun(serverHost, serverPort));
+	});
+}
+
+int rtcDeleteStunUdpMuxMonitor(int monitor) {
+	return wrap([&] {
+		auto owned = getStunUdpMuxMonitor(monitor);
+		owned->stop();
+		std::lock_guard lock(mutex);
+		stunUdpMuxMonitorMap.erase(monitor);
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcGetStunUdpMuxBinding(int monitor, unsigned int index, rtcStunBinding *binding) {
+	return wrap([&] {
+		if (!binding)
+			throw std::invalid_argument("STUN binding output is required");
+		auto value = getStunUdpMuxMonitor(monitor)->binding(index);
+		if (!value) return RTC_ERR_NOT_AVAIL;
+		rtcStunBinding copy{};
+		if (value->serverAddress.size() >= sizeof(copy.serverAddress) ||
+		    value->mappedAddress.size() >= sizeof(copy.mappedAddress))
+			throw std::runtime_error("STUN binding address exceeds buffer size");
+		std::copy(value->serverAddress.begin(), value->serverAddress.end(), copy.serverAddress);
+		std::copy(value->mappedAddress.begin(), value->mappedAddress.end(), copy.mappedAddress);
+		copy.serverPort = value->serverPort;
+		copy.mappedPort = value->mappedPort;
+		copy.state = static_cast<rtcStunBindingState>(value->state);
+		copy.successfulResponses = value->successfulResponses;
+		copy.failedTransactions = value->failedTransactions;
+		copy.mappingRevision = value->mappingRevision;
+		copy.lastSuccessAgeMs = value->lastSuccessAgeMs.value_or(std::numeric_limits<uint64_t>::max());
+		*binding = copy;
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcPrepareIceUdpMuxPeer(int listener, uint64_t requestId, const rtcConfiguration *config,
+                           const char *remoteSdp, const rtcLocalDescriptionInit *localInit, int *pc) {
+	if (pc)
+		*pc = -1;
+	return wrap([&] {
+		if (!pc || !remoteSdp || !localInit || !localInit->iceUfrag || !localInit->icePwd)
+			throw std::invalid_argument("Peer output, remote description and ICE credentials are required");
+		auto owned = getIceUdpMuxListener(listener);
+		shared_ptr<PeerConnection> peer;
+		std::exception_ptr error;
+		try {
+			owned->prepare(requestId, convertConfiguration(config), Description(remoteSdp, "offer"),
+			               {string(localInit->iceUfrag), string(localInit->icePwd)}, peer);
+		} catch (...) {
+			error = std::current_exception();
+		}
+		// Publish ownership even when preparing the SDP failed after construction.
+		if (peer) {
+			*pc = emplacePeerConnection(std::move(peer));
+		}
+		if (error)
+			std::rethrow_exception(error);
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcAcceptIceUdpMuxPeer(int listener, uint64_t requestId, int pc) {
+	return wrap([&] {
+		getIceUdpMuxListener(listener)->accept(requestId, getPeerConnection(pc));
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcRejectIceUdpMuxRequest(int listener, uint64_t requestId) {
+	return wrap([&] {
+		getIceUdpMuxListener(listener)->reject(requestId);
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcAttachIceUdpMuxPeer(int listener, uint64_t requestId, int pc) {
+	return wrap([&] {
+		getIceUdpMuxListener(listener)->attach(requestId, getPeerConnection(pc));
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcGetIceUdpMuxListenerStats(int listener, rtcIceUdpMuxListenerStats *stats) {
+	return wrap([&] {
+		if (!stats)
+			throw std::invalid_argument("Statistics output is required");
+		auto value = getIceUdpMuxListener(listener)->stats();
+		*stats = {value.received, value.rejected, value.notifications, value.duplicates,
+		          value.agents, value.mappedTuples, value.pendingRequests};
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcSetIceUdpMuxAdmission(int listener, const rtcIceUdpMuxAdmission *admission) {
+	return wrap([&] {
+		optional<IceUdpMuxAdmission> value;
+		// An invalid key throws after earlier secrets were copied; once handed over, the listener wipes them
+		scope_guard wipeSecrets([&] {
+			if (value)
+				for (auto &key : value->keys)
+					impl::utils::wipe(key.secret);
+		});
+		if (admission) {
+			if (admission->contextSize < 0 || (admission->contextSize && !admission->context) ||
+			    admission->keysCount < 0 || (admission->keysCount && !admission->keys))
+				throw std::invalid_argument("Invalid ICE UDP mux admission");
+			auto context = static_cast<const byte *>(admission->context);
+			value.emplace();
+			value->context.assign(context, context + admission->contextSize);
+			for (int i = 0; i < admission->keysCount; ++i) {
+				const auto &key = admission->keys[i];
+				if (!key.ufragPrefix || key.secretSize < 0 || (key.secretSize && !key.secret))
+					throw std::invalid_argument("Invalid ICE UDP mux admission key");
+				auto secret = static_cast<const byte *>(key.secret);
+				value->keys.push_back({key.ufragPrefix, binary(secret, secret + key.secretSize)});
+			}
+		}
+		getIceUdpMuxListener(listener)->setAdmission(std::move(value));
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcSetIceUdpMuxProxyProtocol(const char *bindAddress, uint16_t port, const char *const *proxies,
+                                 int count) {
+	return wrap([&] {
+		if (count < 0 || (count > 0 && !proxies))
+			throw std::invalid_argument("Invalid PROXY protocol relay list");
+		std::vector<string> list;
+		for (int i = 0; i < count; ++i) {
+			if (!proxies[i])
+				throw std::invalid_argument("Invalid PROXY protocol relay");
+			list.emplace_back(proxies[i]);
+		}
+		auto address = bindAddress ? optional<string>(bindAddress) : nullopt;
+		SetIceUdpMuxProxyProtocol(port, std::move(address), list);
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcGetIceUdpMuxProxyRelay(const char *bindAddress, uint16_t port, const char *clientAddress,
+                              uint16_t clientPort, char *buffer, int size) {
+	return wrap([&] {
+		if (!clientAddress)
+			throw std::invalid_argument("Unexpected null pointer for client address");
+		auto address = bindAddress ? optional<string>(bindAddress) : nullopt;
+		if (auto relay = GetIceUdpMuxProxyRelay(port, std::move(address), clientAddress, clientPort))
+			return copyAndReturn(std::move(*relay), buffer, size);
+		else
+			return RTC_ERR_NOT_AVAIL;
+	});
+}
+
 int rtcCreatePeerConnection(const rtcConfiguration *config) {
 	return wrap([config] {
-		Configuration c;
-		for (int i = 0; i < config->iceServersCount; ++i)
-			c.iceServers.emplace_back(string(config->iceServers[i]));
-
-		if (config->proxyServer)
-			c.proxyServer.emplace(config->proxyServer);
-
-		if (config->bindAddress)
-			c.bindAddress = string(config->bindAddress);
-
-		if (config->portRangeBegin > 0 || config->portRangeEnd > 0) {
-			c.portRangeBegin = config->portRangeBegin;
-			c.portRangeEnd = config->portRangeEnd;
-		}
-
-		c.certificateType = static_cast<CertificateType>(config->certificateType);
-		if (config->certificatePemFile)
-			c.certificatePemFile = string(config->certificatePemFile);
-		if (config->keyPemFile)
-			c.keyPemFile = string(config->keyPemFile);
-		if (config->keyPemPass)
-			c.keyPemPass = string(config->keyPemPass);
-		c.iceTransportPolicy = static_cast<TransportPolicy>(config->iceTransportPolicy);
-		c.enableIceTcp = config->enableIceTcp;
-		c.enableIceUdpMux = config->enableIceUdpMux;
-		c.disableAutoNegotiation = config->disableAutoNegotiation;
-		c.forceMediaTransport = config->forceMediaTransport;
-		c.disableFingerprintVerification = config->disableFingerprintVerification;
-
-		if (config->mtu > 0)
-			c.mtu = size_t(config->mtu);
-
-		if (config->maxMessageSize)
-			c.maxMessageSize = size_t(config->maxMessageSize);
-
+		Configuration c = convertConfiguration(config);
 		return emplacePeerConnection(std::make_shared<PeerConnection>(std::move(c)));
+	});
+}
+
+#ifdef RTC_ENABLE_TEST_DIAGNOSTICS
+uint64_t rtcGetPeerConnectionCreationAttempts(void) { return impl::PeerConnection::creationAttempts.load(); }
+#endif
+
+int rtcClosePeerConnectionAsync(int pc, rtcPeerConnectionClosedCallbackFunc cb, void *ptr) {
+	return wrap([&] {
+		if (!cb) throw std::invalid_argument("Completion callback is required");
+		getPeerConnection(pc)->closeAsync([pc, cb, ptr] { cb(pc, ptr); });
+		return RTC_ERR_SUCCESS;
 	});
 }
 
@@ -456,6 +749,13 @@ int rtcClosePeerConnection(int pc) {
 		auto peerConnection = getPeerConnection(pc);
 		peerConnection->close();
 		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcClosePeerConnectionAndWait(int pc, int timeoutMs) {
+	return wrap([pc, timeoutMs] {
+		if (timeoutMs < 1 || timeoutMs > 30000) return RTC_ERR_INVALID;
+		return getPeerConnection(pc)->closeAndWait(milliseconds(timeoutMs)) ? RTC_ERR_SUCCESS : RTC_ERR_NOT_AVAIL;
 	});
 }
 
@@ -534,6 +834,21 @@ int rtcSetGatheringStateChangeCallback(int pc, rtcGatheringStateCallbackFunc cb)
 			});
 		else
 			peerConnection->onGatheringStateChange(nullptr);
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcSetSelectedCandidatePairChangeCallback(int pc, rtcSelectedCandidatePairCallbackFunc cb) {
+	return wrap([&] {
+		auto peerConnection = getPeerConnection(pc);
+		if (cb)
+			peerConnection->onSelectedCandidatePairChange(
+			    [pc, cb](Candidate local, Candidate remote) {
+				    if (auto ptr = getUserPointer(pc))
+					    cb(pc, string(local).c_str(), string(remote).c_str(), *ptr);
+			    });
+		else
+			peerConnection->onSelectedCandidatePairChange(nullptr);
 		return RTC_ERR_SUCCESS;
 	});
 }
@@ -741,6 +1056,43 @@ int rtcGetSelectedCandidatePair(int pc, char *local, int localSize, char *remote
 bool rtcIsNegotiationNeeded(int pc) {
 	return wrap([&] { return getPeerConnection(pc)->negotiationNeeded() ? 0 : 1; }) == 0 ? true
 	                                                                                     : false;
+}
+
+int rtcGetRtt(int pc) {
+	return wrap([&] {
+		auto peerConnection = getPeerConnection(pc);
+
+		if (auto rtt = peerConnection->rtt())
+			return int(rtt->count());
+		else
+			return RTC_ERR_NOT_AVAIL;
+	});
+}
+
+int rtcGetSctpStats(int pc, rtcSctpStats *stats) {
+	return wrap([&] {
+		if (!stats)
+			throw std::invalid_argument("Statistics output is required");
+
+		auto peerConnection = getPeerConnection(pc);
+		auto value = peerConnection->sctpStats();
+		if (!value)
+			return RTC_ERR_NOT_AVAIL;
+
+		*stats = {int(value->rtt.count()),  int(value->rto.count()), value->congestionWindow,
+		          value->peerReceiveWindow, value->unackedChunks,    value->pendingChunks,
+		          value->dataTimeouts,      value->sendQueueBytes,   value->sendBufferSize,
+		          value->receiveQueueBytes, value->fastRetransmits, value->retransmittedChunks,
+		          value->gapSacks,          value->duplicateTsnsReceived};
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcGetCloseReason(int pc) {
+	return wrap([&] {
+		auto peerConnection = getPeerConnection(pc);
+		return static_cast<int>(peerConnection->closeReason());
+	});
 }
 
 int rtcGetMaxDataChannelStream(int pc) {
@@ -1970,6 +2322,9 @@ int rtcSetSctpSettings(const rtcSctpSettings *settings) {
 		if (settings->heartbeatIntervalMs > 0)
 			s.heartbeatInterval = milliseconds(settings->heartbeatIntervalMs);
 
+		if (settings->cwndBasedMaxBurst != 0)
+			s.cwndBasedMaxBurst = settings->cwndBasedMaxBurst > 0;
+
 		SetSctpSettings(std::move(s));
 		return RTC_ERR_SUCCESS;
 	});
@@ -1999,4 +2354,3 @@ void rtcCleanup() {
 		PLOG_ERROR << e.what();
 	}
 }
-

@@ -19,12 +19,14 @@
 
 #include <chrono>
 #include <functional>
+#include <future>
 
 namespace rtc {
 
 namespace impl {
 
 struct PeerConnection;
+struct IceUdpMuxListener;
 
 }
 
@@ -40,7 +42,26 @@ struct RTC_CPP_EXPORT LocalDescriptionInit {
     optional<string> icePwd;
 };
 
+// What the SCTP association reports about itself
+struct SctpStats {
+	std::chrono::milliseconds rtt{0}; // Smoothed round trip time, 0 until sampled or under 1 ms
+	std::chrono::milliseconds rto{0}; // Retransmission timeout
+	uint32_t congestionWindow = 0;    // Bytes
+	uint32_t peerReceiveWindow = 0;   // Bytes
+	uint32_t unackedChunks = 0;       // DATA chunks sent and not acknowledged yet
+	uint32_t pendingChunks = 0;       // Received chunks waiting for reassembly or ordering
+	uint32_t dataTimeouts = 0;        // Retransmission timer expiries since the association started
+	uint32_t sendQueueBytes = 0;      // Accepted for sending and not acknowledged yet, sent or not
+	uint32_t sendBufferSize = 0;      // Bytes the send queue may hold before sending would block
+	uint32_t receiveQueueBytes = 0;   // Received bytes waiting for reassembly or ordering
+	uint32_t fastRetransmits = 0;     // Packets sent by fast retransmit, after gap reports
+	uint32_t retransmittedChunks = 0; // DATA chunks sent again, by fast retransmit or timeout
+	uint32_t gapSacks = 0;            // SACKs received that reported gaps
+	uint32_t duplicateTsnsReceived = 0; // DATA chunks received that had arrived already
+};
+
 class RTC_CPP_EXPORT PeerConnection final : CheshireCat<impl::PeerConnection> {
+	friend struct impl::IceUdpMuxListener;
 public:
 	enum class State : int {
 		New = RTC_NEW,
@@ -75,17 +96,34 @@ public:
 		HaveRemotePranswer = RTC_SIGNALING_HAVE_REMOTE_PRANSWER,
 	};
 
+	// Why the connection closed, as far as this side can tell; see rtcCloseReason
+	enum class CloseReason : int {
+		None = RTC_CLOSE_REASON_NONE,
+		Local = RTC_CLOSE_REASON_LOCAL,
+		RemoteShutdown = RTC_CLOSE_REASON_REMOTE_SHUTDOWN,
+		RemoteAbort = RTC_CLOSE_REASON_REMOTE_ABORT,
+		SctpTimeout = RTC_CLOSE_REASON_SCTP_TIMEOUT,
+		IceFailed = RTC_CLOSE_REASON_ICE_FAILED,
+		TransportFailed = RTC_CLOSE_REASON_TRANSPORT_FAILED
+	};
+
 	PeerConnection();
 	PeerConnection(Configuration config);
 	~PeerConnection();
 
 	void close();
+	// Initiate force closure without blocking; ready after final transport destruction.
+	std::shared_future<void> closeAsync();
+	void closeAsync(std::function<void()> callback);
+	// External threads only: initiate closure and wait at most timeout for teardown.
+	bool closeAndWait(std::chrono::milliseconds timeout);
 
 	const Configuration *config() const;
 	State state() const;
 	IceState iceState() const;
 	GatheringState gatheringState() const;
 	SignalingState signalingState() const;
+	CloseReason closeReason() const;
 	bool negotiationNeeded() const;
 	bool hasMedia() const;
 	optional<Description> localDescription() const;
@@ -120,6 +158,9 @@ public:
 	void onStateChange(std::function<void(State state)> callback);
 	void onIceStateChange(std::function<void(IceState state)> callback);
 	void onGatheringStateChange(std::function<void(GatheringState state)> callback);
+	// Each time ICE selects another pair, including a renomination after the connection is up
+	void onSelectedCandidatePairChange(
+	    std::function<void(Candidate local, Candidate remote)> callback);
 	void onSignalingStateChange(std::function<void(SignalingState state)> callback);
 
 	void resetCallbacks();
@@ -130,6 +171,7 @@ public:
 	size_t bytesSent();
 	size_t bytesReceived();
 	optional<std::chrono::milliseconds> rtt();
+	optional<SctpStats> sctpStats();
 };
 
 RTC_CPP_EXPORT std::ostream &operator<<(std::ostream &out, PeerConnection::State state);

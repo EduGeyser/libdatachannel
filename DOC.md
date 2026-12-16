@@ -99,10 +99,12 @@ typedef struct {
 	bool enableIceUdpMux;
 	bool disableAutoNegotiation;
 	bool forceMediaTransport;
-	uint16_t portRangeBegin;
-	uint16_t portRangeEnd;
+	int portRangeBegin;
+	int portRangeEnd;
 	int mtu;
 	int maxMessageSize;
+	bool manualDataChannelDscp;
+	int dataChannelDscp;
 } rtcConfiguration;
 ```
 
@@ -121,10 +123,12 @@ Arguments:
   - `enableIceUdpMux`: if true, connections are multiplexed on the same UDP port (should be combined with `portRangeBegin` and `portRangeEnd`, ignored with libnice as ICE backend)
   - `disableAutoNegotiation`: if true, the user is responsible for calling `rtcSetLocalDescription` after creating a Data Channel and after setting the remote description
   - `forceMediaTransport`: if true, the connection allocates the SRTP media transport even if no tracks are present (necessary to add tracks during later renegotiation)
-  - `portRangeBegin` (optional): first port (included) of the allowed local port range (0 if unused)
-  - `portRangeEnd` (optional): last port (included) of the allowed local port (0 if unused)
+  - `portRangeBegin` (optional): first port (included) of the allowed local port range, 1 to 65535 (0 if unused)
+  - `portRangeEnd` (optional): last port (included) of the allowed local port range, 1 to 65535 (0 if unused)
   - `mtu` (optional): manually set the Maximum Transfer Unit (MTU) for the connection (0 if automatic)
   - `maxMessageSize` (optional): manually set the local maximum message size for Data Channels (0 if default)
+  - `manualDataChannelDscp`: if true, use `dataChannelDscp` for Data Channel packets and the DTLS handshake instead of the default AF11 (10)
+  - `dataChannelDscp` (optional): the DSCP to use, 0 to 63, for instance 0 for best effort (ignored if `manualDataChannelDscp` is false)
 
 Return value: the identifier of the new Peer Connection or a negative error code.
 

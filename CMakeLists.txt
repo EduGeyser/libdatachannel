@@ -75,6 +75,7 @@ set(LIBDATACHANNEL_SOURCES
 	${CMAKE_CURRENT_SOURCE_DIR}/src/dependencydescriptor.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/src/description.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/src/iceudpmuxlistener.cpp
+	${CMAKE_CURRENT_SOURCE_DIR}/src/stunudpmuxmonitor.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/src/mediahandler.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/src/global.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/src/message.cpp
@@ -117,6 +118,7 @@ set(LIBDATACHANNEL_HEADERS
 	${CMAKE_CURRENT_SOURCE_DIR}/include/rtc/dependencydescriptor.hpp
 	${CMAKE_CURRENT_SOURCE_DIR}/include/rtc/description.hpp
 	${CMAKE_CURRENT_SOURCE_DIR}/include/rtc/iceudpmuxlistener.hpp
+	${CMAKE_CURRENT_SOURCE_DIR}/include/rtc/stunudpmuxmonitor.hpp
 	${CMAKE_CURRENT_SOURCE_DIR}/include/rtc/mediahandler.hpp
 	${CMAKE_CURRENT_SOURCE_DIR}/include/rtc/rtcpreceivingsession.hpp
 	${CMAKE_CURRENT_SOURCE_DIR}/include/rtc/common.hpp
@@ -165,6 +167,7 @@ set(LIBDATACHANNEL_IMPL_SOURCES
 	${CMAKE_CURRENT_SOURCE_DIR}/src/impl/dtlstransport.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/src/impl/icetransport.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/src/impl/iceudpmuxlistener.cpp
+	${CMAKE_CURRENT_SOURCE_DIR}/src/impl/stunudpmuxmonitor.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/src/impl/init.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/src/impl/peerconnection.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/src/impl/logcounter.cpp
@@ -198,6 +201,7 @@ set(LIBDATACHANNEL_IMPL_HEADERS
 	${CMAKE_CURRENT_SOURCE_DIR}/src/impl/dtlstransport.hpp
 	${CMAKE_CURRENT_SOURCE_DIR}/src/impl/icetransport.hpp
 	${CMAKE_CURRENT_SOURCE_DIR}/src/impl/iceudpmuxlistener.hpp
+	${CMAKE_CURRENT_SOURCE_DIR}/src/impl/stunudpmuxmonitor.hpp
 	${CMAKE_CURRENT_SOURCE_DIR}/src/impl/init.hpp
 	${CMAKE_CURRENT_SOURCE_DIR}/src/impl/internals.hpp
 	${CMAKE_CURRENT_SOURCE_DIR}/src/impl/peerconnection.hpp
@@ -232,6 +236,8 @@ set(TESTS_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/test/dtls.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/negotiated.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/reliability.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/sctp_stats.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/stunudpmux_monitor.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/test/simulcast_sdp_generation.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/test/simulcast_sdp_parsing.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/turn_connectivity.cpp
@@ -595,6 +601,7 @@ if(NOT NO_TESTS)
 		XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER com.github.paullouisageneau.libdatachannel.tests)
 
 	target_include_directories(datachannel-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+	target_compile_definitions(datachannel-tests PRIVATE USE_NICE=$<BOOL:${USE_NICE}>)
 	target_link_libraries(datachannel-tests datachannel Threads::Threads)
 
 	# Benchmark
@@ -643,3 +650,35 @@ if(NOT NO_EXAMPLES)
 	add_subdirectory(examples/copy-paste-capi)
 endif()
 
+
+option(TRANSPORT_TEARDOWN_TESTS "Build focused transport teardown regressions" OFF)
+if(TRANSPORT_TEARDOWN_TESTS AND NOT USE_NICE)
+    enable_testing()
+    add_executable(transport-teardown-test test/transport_teardown.cpp)
+    set_target_properties(transport-teardown-test PROPERTIES CXX_STANDARD 17)
+    # This regression inspects implementation types, so it needs the same backend
+    # defines and dependency usage requirements as the implementation itself.
+    get_target_property(teardown_includes datachannel-static INCLUDE_DIRECTORIES)
+    get_target_property(teardown_definitions datachannel-static COMPILE_DEFINITIONS)
+    get_target_property(teardown_dependencies datachannel-static LINK_LIBRARIES)
+    target_include_directories(transport-teardown-test PRIVATE ${teardown_includes})
+    target_compile_definitions(transport-teardown-test PRIVATE ${teardown_definitions})
+    target_link_libraries(transport-teardown-test PRIVATE datachannel-static ${teardown_dependencies})
+    add_test(NAME transport-teardown COMMAND transport-teardown-test)
+    set_tests_properties(transport-teardown PROPERTIES TIMEOUT 20)
+endif()
+
+option(ICE_UDP_MUX_TESTS "Build focused incoming ICE request tests" OFF)
+option(RTC_ENABLE_TEST_DIAGNOSTICS "Compile test-only native construction counters" ${ICE_UDP_MUX_TESTS})
+if(RTC_ENABLE_TEST_DIAGNOSTICS)
+    target_compile_definitions(datachannel PUBLIC RTC_ENABLE_TEST_DIAGNOSTICS=1)
+    target_compile_definitions(datachannel-static PUBLIC RTC_ENABLE_TEST_DIAGNOSTICS=1)
+endif()
+if(ICE_UDP_MUX_TESTS AND NOT USE_NICE AND NOT WIN32 AND NOT USE_GNUTLS AND NOT USE_MBEDTLS)
+    enable_testing()
+    add_executable(ice-udp-mux-pending-test test/iceudpmux_pending.cpp)
+    set_target_properties(ice-udp-mux-pending-test PROPERTIES CXX_STANDARD 17)
+    target_link_libraries(ice-udp-mux-pending-test PRIVATE datachannel-static OpenSSL::Crypto)
+    add_test(NAME ice-udp-mux-pending COMMAND ice-udp-mux-pending-test)
+    set_tests_properties(ice-udp-mux-pending PROPERTIES TIMEOUT 30)
+endif()

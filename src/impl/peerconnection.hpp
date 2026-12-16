@@ -28,15 +28,21 @@
 namespace rtc::impl {
 
 struct PeerConnection : std::enable_shared_from_this<PeerConnection> {
+#ifdef RTC_ENABLE_TEST_DIAGNOSTICS
+	static std::atomic<uint64_t> creationAttempts;
+#endif
 	using State = rtc::PeerConnection::State;
 	using IceState = rtc::PeerConnection::IceState;
 	using GatheringState = rtc::PeerConnection::GatheringState;
 	using SignalingState = rtc::PeerConnection::SignalingState;
+	using CloseReason = rtc::PeerConnection::CloseReason;
 
 	PeerConnection(Configuration config_);
 	~PeerConnection();
 
 	void close();
+	bool closeAndWait(std::chrono::milliseconds timeout);
+	std::shared_future<void> closeAsync(std::function<void()> callback = nullptr);
 	void remoteClose();
 
 	optional<Description> localDescription() const;
@@ -78,6 +84,7 @@ struct PeerConnection : std::enable_shared_from_this<PeerConnection> {
 	void populateLocalDescription(Description &description) const;
 	void processLocalDescription(Description description);
 	void processLocalCandidate(Candidate candidate);
+	void processSelectedCandidatePair(Candidate local, Candidate remote);
 	void processRemoteDescription(Description description);
 	void processRemoteCandidate(Candidate candidate);
 	string localBundleMid() const;
@@ -101,6 +108,11 @@ struct PeerConnection : std::enable_shared_from_this<PeerConnection> {
 	bool changeGatheringState(GatheringState newState);
 	bool changeSignalingState(SignalingState newState);
 
+	// Keeps the first reason, so the transport that ended the connection is the one reported
+	void setCloseReason(CloseReason reason);
+	CloseReason closeReason() const;
+	void recordSctpCloseReason();
+
 	void resetCallbacks();
 
 	CertificateFingerprint remoteFingerprint();
@@ -108,7 +120,7 @@ struct PeerConnection : std::enable_shared_from_this<PeerConnection> {
 	// Helper method for asynchronous callback invocation
 	template <typename... Args> void trigger(synchronized_callback<Args...> *cb, Args... args) {
 		try {
-			(*cb)(std::move(args...));
+			(*cb)(std::move(args)...);
 		} catch (const std::exception &e) {
 			PLOG_WARNING << "Uncaught exception in callback: " << e.what();
 		}
@@ -120,6 +132,7 @@ struct PeerConnection : std::enable_shared_from_this<PeerConnection> {
 	std::atomic<GatheringState> gatheringState = GatheringState::New;
 	std::atomic<SignalingState> signalingState = SignalingState::Stable;
 	std::atomic<bool> closing = false;
+	std::atomic<CloseReason> mCloseReason = CloseReason::None;
 	std::mutex signalingMutex;
 
 	synchronized_callback<shared_ptr<rtc::DataChannel>> dataChannelCallback;
@@ -128,6 +141,7 @@ struct PeerConnection : std::enable_shared_from_this<PeerConnection> {
 	synchronized_callback<State> stateChangeCallback;
 	synchronized_callback<IceState> iceStateChangeCallback;
 	synchronized_callback<GatheringState> gatheringStateChangeCallback;
+	synchronized_callback<Candidate, Candidate> selectedCandidatePairChangeCallback;
 	synchronized_callback<SignalingState> signalingStateChangeCallback;
 	synchronized_callback<shared_ptr<rtc::Track>> trackCallback;
 
@@ -165,6 +179,18 @@ private:
 	std::unordered_map<uint32_t, weak_ptr<Track>> mTracksBySsrc; // by SSRC
 	std::vector<weak_ptr<Track>> mTrackLines;                    // by SDP order
 	mutable std::shared_mutex mTracksMutex;
+
+	struct TeardownCompletion {
+		std::promise<void> promise;
+		std::shared_future<void> future = promise.get_future().share();
+		std::mutex mutex;
+		bool complete = false;
+		std::vector<std::function<void()>> callbacks;
+		void finish();
+		void observe(std::function<void()> callback);
+	};
+	std::shared_ptr<TeardownCompletion> mTeardown = std::make_shared<TeardownCompletion>();
+	std::atomic<bool> mAsyncCloseRequested{false};
 
 	Queue<shared_ptr<DataChannel>> mPendingDataChannels;
 	Queue<shared_ptr<Track>> mPendingTracks;

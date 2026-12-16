@@ -74,6 +74,7 @@ struct RTC_CPP_EXPORT Configuration {
 	TransportPolicy iceTransportPolicy = TransportPolicy::All;
 	bool enableIceTcp = false;
 	bool enableIceUdpMux = false; // libjuice only
+	bool iceUdpMuxDirect = false; // libjuice only, skip a pending listener's admission
 	bool disableAutoNegotiation = false;
 	bool disableAutoGathering = false;
 	bool forceMediaTransport = false;
@@ -88,6 +89,9 @@ struct RTC_CPP_EXPORT Configuration {
 
 	// Local maximum message size for Data Channels
 	optional<size_t> maxMessageSize;
+
+	// DSCP for Data Channel packets and the DTLS handshake, 0 to 63, default AF11 (10)
+	optional<unsigned int> dataChannelDscp;
 
 	// Certificates and private keys
 	optional<string> certificatePemFile;

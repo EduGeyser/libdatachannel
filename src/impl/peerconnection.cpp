@@ -46,7 +46,14 @@ static LogCounter
 
 const string PemBeginCertificateTag = "-----BEGIN CERTIFICATE-----";
 
+#ifdef RTC_ENABLE_TEST_DIAGNOSTICS
+std::atomic<uint64_t> PeerConnection::creationAttempts{0};
+#endif
+
 PeerConnection::PeerConnection(Configuration config_) : config(std::move(config_)) {
+#ifdef RTC_ENABLE_TEST_DIAGNOSTICS
+	++creationAttempts;
+#endif
 	PLOG_VERBOSE << "Creating PeerConnection";
 
 	if (config.certificatePemFile && config.keyPemFile) {
@@ -64,6 +71,9 @@ PeerConnection::PeerConnection(Configuration config_) : config(std::move(config_
 
 	if (config.portRangeEnd && config.portRangeBegin > config.portRangeEnd)
 		throw std::invalid_argument("Invalid port range");
+
+	if (config.dataChannelDscp && *config.dataChannelDscp > 63)
+		throw std::invalid_argument("Invalid Data Channel DSCP value");
 
 	if (config.mtu) {
 		if (*config.mtu < 576) // Min MTU for IPv4
@@ -90,6 +100,37 @@ void PeerConnection::close() {
 		else
 			remoteClose();
 	}
+}
+
+bool PeerConnection::closeAndWait(std::chrono::milliseconds timeout) {
+	return closeAsync().wait_for(timeout) == std::future_status::ready;
+}
+
+std::shared_future<void> PeerConnection::closeAsync(std::function<void()> callback) {
+	if (callback) mTeardown->observe(std::move(callback));
+	if (!mAsyncCloseRequested.exchange(true))
+		ThreadPool::Instance().enqueue([self = shared_from_this()] { self->remoteClose(); });
+	return mTeardown->future;
+}
+
+void PeerConnection::TeardownCompletion::observe(std::function<void()> callback) {
+	{
+		std::lock_guard lock(mutex);
+		if (!complete) { callbacks.push_back(std::move(callback)); return; }
+	}
+	ThreadPool::Instance().enqueue(std::move(callback));
+}
+
+void PeerConnection::TeardownCompletion::finish() {
+	std::vector<std::function<void()>> ready;
+	{
+		std::lock_guard lock(mutex);
+		complete = true;
+		ready.swap(callbacks);
+	}
+	promise.set_value();
+	// Application callbacks must not run inside a transport destructor or hold its locks.
+	for (auto &callback : ready) ThreadPool::Instance().enqueue(std::move(callback));
 }
 
 void PeerConnection::remoteClose() {
@@ -176,11 +217,13 @@ shared_ptr<IceTransport> PeerConnection::initIceTransport() {
 						    changeIceState(IceState::Completed);
 						    break;
 					    case IceTransport::State::Failed:
+						    setCloseReason(CloseReason::IceFailed);
 						    changeIceState(IceState::Failed);
 						    changeState(State::Failed);
 						    mProcessor.enqueue(&PeerConnection::remoteClose, shared_from_this());
 						    break;
 					    case IceTransport::State::Disconnected:
+						    setCloseReason(CloseReason::IceFailed);
 						    changeIceState(IceState::Disconnected);
 						    changeState(State::Disconnected);
 						    mProcessor.enqueue(&PeerConnection::remoteClose, shared_from_this());
@@ -207,12 +250,14 @@ shared_ptr<IceTransport> PeerConnection::initIceTransport() {
 						    break;
 					    }
 				    });
-		    });
+		    },
+		    weak_bind(&PeerConnection::processSelectedCandidatePair, this, _1, _2));
 
 		return emplaceTransport(this, &mIceTransport, std::move(transport));
 
 	} catch (const std::exception &e) {
 		PLOG_ERROR << e.what();
+		setCloseReason(CloseReason::TransportFailed);
 		changeState(State::Failed);
 		throw std::runtime_error("ICE transport initialization failed");
 	}
@@ -255,10 +300,15 @@ shared_ptr<DtlsTransport> PeerConnection::initDtlsTransport() {
 						mProcessor.enqueue(&PeerConnection::openTracks, shared_from_this());
 						break;
 					case DtlsTransport::State::Failed:
+						setCloseReason(CloseReason::TransportFailed);
 						changeState(State::Failed);
 						mProcessor.enqueue(&PeerConnection::remoteClose, shared_from_this());
 						break;
 					case DtlsTransport::State::Disconnected:
+						if (auto dtls = getDtlsTransport(); dtls && dtls->remoteClosed())
+							setCloseReason(CloseReason::RemoteShutdown);
+						else
+							setCloseReason(CloseReason::TransportFailed);
 						changeState(State::Disconnected);
 						mProcessor.enqueue(&PeerConnection::remoteClose, shared_from_this());
 						break;
@@ -291,10 +341,14 @@ shared_ptr<DtlsTransport> PeerConnection::initDtlsTransport() {
 			                                            dtlsStateChangeCallback);
 		}
 
+		if (config.dataChannelDscp)
+			transport->setHandshakeDscp(*config.dataChannelDscp);
+
 		return emplaceTransport(this, &mDtlsTransport, std::move(transport));
 
 	} catch (const std::exception &e) {
 		PLOG_ERROR << e.what();
+		setCloseReason(CloseReason::TransportFailed);
 		changeState(State::Failed);
 		throw std::runtime_error("DTLS transport initialization failed");
 	}
@@ -342,10 +396,12 @@ shared_ptr<SctpTransport> PeerConnection::initSctpTransport() {
 						                       shared_from_this());
 						    break;
 					    case SctpTransport::State::Failed:
+						    recordSctpCloseReason();
 						    changeState(State::Failed);
 						    mProcessor.enqueue(&PeerConnection::remoteClose, shared_from_this());
 						    break;
 					    case SctpTransport::State::Disconnected:
+						    recordSctpCloseReason();
 						    changeState(State::Disconnected);
 						    mProcessor.enqueue(&PeerConnection::remoteClose, shared_from_this());
 						    break;
@@ -360,6 +416,7 @@ shared_ptr<SctpTransport> PeerConnection::initSctpTransport() {
 
 	} catch (const std::exception &e) {
 		PLOG_ERROR << e.what();
+		setCloseReason(CloseReason::TransportFailed);
 		changeState(State::Failed);
 		throw std::runtime_error("SCTP transport initialization failed");
 	}
@@ -403,10 +460,20 @@ void PeerConnection::closeTransports() {
 
 	using array = std::array<shared_ptr<Transport>, 3>;
 	array transports{std::move(sctp), std::move(dtls), std::move(ice)};
+	const auto count = std::count_if(transports.begin(), transports.end(), [](const auto &t) { return bool(t); });
+	auto remaining = std::make_shared<std::atomic<size_t>>(count);
+	if (count == 0)
+		mTeardown->finish();
 
-	for (const auto &t : transports)
-		if (t)
+	for (const auto &t : transports) {
+		if (t) {
 			t->onStateChange(nullptr);
+			t->onDestroyed([remaining, completion = mTeardown] {
+				if (remaining->fetch_sub(1) == 1)
+					completion->finish();
+			});
+		}
+	}
 
 	TearDownProcessor::Instance().enqueue(
 	    [transports = std::move(transports), token = Init::Instance().token()]() mutable {
@@ -1129,6 +1196,13 @@ void PeerConnection::processLocalCandidate(Candidate candidate) {
 	                   &localCandidateCallback, std::move(candidate));
 }
 
+void PeerConnection::processSelectedCandidatePair(Candidate local, Candidate remote) {
+	PLOG_DEBUG << "Selected candidate pair: " << local << " -> " << remote;
+
+	mProcessor.enqueue(&PeerConnection::trigger<Candidate, Candidate>, shared_from_this(),
+	                   &selectedCandidatePairChangeCallback, std::move(local), std::move(remote));
+}
+
 void PeerConnection::processRemoteDescription(Description description) {
 	// Create tracks from remote description
 	for (int i = 0; i < description.mediaCount(); ++i) {
@@ -1443,6 +1517,28 @@ bool PeerConnection::changeSignalingState(SignalingState newState) {
 	return true;
 }
 
+void PeerConnection::setCloseReason(CloseReason reason) {
+	auto expected = CloseReason::None;
+	mCloseReason.compare_exchange_strong(expected, reason);
+}
+
+PeerConnection::CloseReason PeerConnection::closeReason() const {
+	if (auto reason = mCloseReason.load(); reason != CloseReason::None)
+		return reason;
+
+	// A send can fail on an ended association before its notification is processed
+	auto sctpTransport = getSctpTransport();
+	return sctpTransport ? sctpTransport->closeReason().value_or(CloseReason::None)
+	                     : CloseReason::None;
+}
+
+void PeerConnection::recordSctpCloseReason() {
+	// Without one of its own, SCTP ended because DTLS did, which records the reason itself
+	if (auto sctpTransport = getSctpTransport())
+		if (auto reason = sctpTransport->closeReason())
+			setCloseReason(*reason);
+}
+
 void PeerConnection::resetCallbacks() {
 	// Unregister all callbacks
 	dataChannelCallback = nullptr;
@@ -1451,6 +1547,7 @@ void PeerConnection::resetCallbacks() {
 	stateChangeCallback = nullptr;
 	iceStateChangeCallback = nullptr;
 	gatheringStateChangeCallback = nullptr;
+	selectedCandidatePairChangeCallback = nullptr;
 	signalingStateChangeCallback = nullptr;
 	trackCallback = nullptr;
 }

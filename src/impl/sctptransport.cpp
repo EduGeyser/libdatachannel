@@ -48,6 +48,27 @@
 #endif
 */
 
+// Missing from usrsctp.h
+#ifndef SCTP_GET_SNDBUF_USE
+#define SCTP_GET_SNDBUF_USE 0x00001101
+struct sctp_sockstat {
+	sctp_assoc_t ss_assoc_id;
+	uint32_t ss_total_sndbuf;
+	uint32_t ss_total_recv_buf;
+};
+#endif
+
+#ifndef SCTP_ASSOC_RECOVERY
+#define SCTP_ASSOC_RECOVERY 0x00001106
+struct sctp_assoc_recovery {
+	sctp_assoc_t sar_assoc_id;
+	uint32_t sar_fast_retransmits;
+	uint32_t sar_retransmitted_chunks;
+	uint32_t sar_gap_sacks;
+	uint32_t sar_duplicate_tsns_received;
+};
+#endif
+
 using namespace std::chrono_literals;
 using namespace std::chrono;
 
@@ -114,6 +135,10 @@ void SctpTransport::SetSettings(const SctpSettings &s) {
 	// Set max burst to 10 MTUs by default (max burst is initially 0, meaning disabled)
 	usrsctp_sysctl_set_sctp_max_burst_default(to_uint32(s.maxBurst.value_or(10)));
 
+	// usrsctp shrinks cwnd to what is in flight plus max burst whenever the sender is
+	// application-limited, which pins it at max burst MTUs through light traffic
+	usrsctp_sysctl_set_sctp_use_cwnd_based_maxburst(s.cwndBasedMaxBurst.value_or(true) ? 1 : 0);
+
 	// Use standard SCTP congestion control (RFC 4960) by default
 	// See https://github.com/paullouisageneau/libdatachannel/issues/354
 	usrsctp_sysctl_set_sctp_default_cc_module(to_uint32(s.congestionControlModule.value_or(0)));
@@ -160,6 +185,9 @@ SctpTransport::SctpTransport(shared_ptr<Transport> lower, const Configuration &c
                              state_callback stateChangeCallback)
     : Transport(lower, std::move(stateChangeCallback)),
       mMaxMessageSize(config.maxMessageSize.value_or(DEFAULT_LOCAL_MAX_MESSAGE_SIZE)),
+      // Recommended medium-priority DSCP value, AF11: Assured Forwarding class 1, low drop
+      // probability. See https://www.rfc-editor.org/rfc/rfc8837.html#section-5
+      mDscp(config.dataChannelDscp.value_or(10)),
       mPorts(std::move(ports)), mSendQueue(0, message_size_func),
       mBufferedAmountCallback(std::move(bufferedAmountCallback)) {
 	onRecv(std::move(recvCallback));
@@ -470,9 +498,7 @@ void SctpTransport::incoming(message_ptr message) {
 }
 
 bool SctpTransport::outgoing(message_ptr message) {
-	// Set recommended medium-priority DSCP value
-	// See https://www.rfc-editor.org/rfc/rfc8837.html#section-5
-	message->dscp = 10; // AF11: Assured Forwarding class 1, low drop probability
+	message->dscp = mDscp;
 	return Transport::outgoing(std::move(message));
 }
 
@@ -874,6 +900,9 @@ void SctpTransport::processNotification(const union sctp_notification *notify, s
 			PLOG_INFO << "SCTP connected";
 			changeState(State::Connected);
 		} else {
+			if (sac.sac_state == SCTP_SHUTDOWN_COMP)
+				mShutdownComplete = true;
+
 			if (state() == State::Connected) {
 				PLOG_INFO << "SCTP disconnected";
 				changeState(State::Disconnected);
@@ -962,6 +991,78 @@ optional<milliseconds> SctpTransport::rtt() {
 		return nullopt;
 
 	return milliseconds(status.sstat_primary.spinfo_srtt);
+}
+
+optional<SctpStats> SctpTransport::stats() {
+	if (state() != State::Connected)
+		return nullopt;
+
+	struct sctp_status status = {};
+	socklen_t len = sizeof(status);
+	if (usrsctp_getsockopt(mSock, IPPROTO_SCTP, SCTP_STATUS, &status, &len))
+		return nullopt;
+
+	struct sctp_timeouts timeouts = {};
+	len = sizeof(timeouts);
+	if (usrsctp_getsockopt(mSock, IPPROTO_SCTP, SCTP_TIMEOUTS, &timeouts, &len))
+		return nullopt;
+
+	struct sctp_sockstat sockstat = {};
+	len = sizeof(sockstat);
+	if (usrsctp_getsockopt(mSock, IPPROTO_SCTP, SCTP_GET_SNDBUF_USE, &sockstat, &len))
+		return nullopt;
+
+	int sndBuf = 0;
+	len = sizeof(sndBuf);
+	if (usrsctp_getsockopt(mSock, SOL_SOCKET, SO_SNDBUF, &sndBuf, &len))
+		return nullopt;
+
+	// A system usrsctp without SCTP_ASSOC_RECOVERY rejects it; its counters then stay 0 rather than
+	// costing the rest of the stats
+	struct sctp_assoc_recovery recovery = {};
+	len = sizeof(recovery);
+	if (usrsctp_getsockopt(mSock, IPPROTO_SCTP, SCTP_ASSOC_RECOVERY, &recovery, &len))
+		recovery = {};
+
+	SctpStats stats;
+	stats.rtt = milliseconds(status.sstat_primary.spinfo_srtt);
+	stats.rto = milliseconds(status.sstat_primary.spinfo_rto);
+	stats.congestionWindow = status.sstat_primary.spinfo_cwnd;
+	stats.peerReceiveWindow = status.sstat_rwnd;
+	stats.unackedChunks = status.sstat_unackdata;
+	stats.pendingChunks = status.sstat_penddata;
+	stats.dataTimeouts = timeouts.stimo_data;
+	stats.sendQueueBytes = sockstat.ss_total_sndbuf;
+	stats.sendBufferSize = uint32_t(std::max(sndBuf, 0));
+	stats.receiveQueueBytes = sockstat.ss_total_recv_buf;
+	stats.fastRetransmits = recovery.sar_fast_retransmits;
+	stats.retransmittedChunks = recovery.sar_retransmitted_chunks;
+	stats.gapSacks = recovery.sar_gap_sacks;
+	stats.duplicateTsnsReceived = recovery.sar_duplicate_tsns_received;
+	return stats;
+}
+
+optional<rtc::PeerConnection::CloseReason> SctpTransport::closeReason() const {
+	using CloseReason = rtc::PeerConnection::CloseReason;
+	if (mShutdownComplete)
+		return CloseReason::RemoteShutdown;
+
+	// usrsctp sets the error when the association ends, before a send can see that, and keeps it
+	int error = 0;
+	socklen_t len = sizeof(error);
+	if (usrsctp_getsockopt(mSock, SOL_SOCKET, SO_ERROR, &error, &len))
+		return nullopt;
+
+	switch (error) {
+	case 0:
+		return nullopt;
+	case ECONNRESET:
+		return CloseReason::RemoteAbort;
+	case ETIMEDOUT:
+		return CloseReason::SctpTimeout;
+	default:
+		return CloseReason::TransportFailed;
+	}
 }
 
 void SctpTransport::UpcallCallback(struct socket *, void *arg, int /* flags */) {
