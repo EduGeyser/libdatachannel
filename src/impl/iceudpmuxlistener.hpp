@@ -39,8 +39,11 @@ struct IceUdpMuxListener final {
 	void attach(uint64_t requestId, shared_ptr<rtc::PeerConnection> peer);
 	void reject(uint64_t requestId);
 	void setAdmission(const optional<IceUdpMuxAdmission> &admission);
+	int bindEndpointAddress(const char *address, char *reason, size_t reasonSize);
+	void configureEndpoint(unsigned int maxPending, uint64_t timeoutMs, bool holdUnknown);
 	IceUdpMuxListenerStats stats() const;
-	shared_ptr<rtc::StunUdpMuxMonitor> monitorStun(string serverHost, uint16_t serverPort);
+	shared_ptr<rtc::StunUdpMuxMonitor> monitorStun(string serverHost, uint16_t serverPort,
+	                                              optional<string> localAddress);
 
 	const uint16_t port;
 	const optional<string> bindAddress;
@@ -65,6 +68,7 @@ private:
 	std::atomic<bool> mStopped{false};
 	std::mutex mStopMutex;
 	bool mPendingMode = false;
+	bool mSharedEndpoint = false;
 	unsigned int mMaxPendingRequests = 256;
 	unsigned int mRequestTimeoutMs = 5000;
 	std::mutex mRequestsMutex;

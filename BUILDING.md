@@ -17,17 +17,35 @@ $ git submodule update --init --recursive --depth 1
 
 ## Build with CMake
 
-The CMake library targets `libdatachannel` and `libdatachannel-static` respectively correspond to the shared and static libraries. The default target will build tests and examples.
+The CMake library targets `datachannel` and `datachannel-static` respectively correspond to the shared and static libraries. The default target will build tests and examples.
 
 Options `USE_GNUTLS` and `USE_MBEDTLS` allow to switch the cryptographic backend to GnuTLS and Mbed TLS respectively, otherwise OpenSSL is selected by default. The option `USE_NICE` allows to switch between libjuice as submodule (default) and libnice as system library.
 
+When building with the bundled libjuice, TURN over TCP is available in every
+configuration. TURN over TLS uses OpenSSL and verifies the relay certificate
+against the platform certificate bundle or root store and the hostname or IP
+address in the TURN URL. OpenSSL trust paths, including the `SSL_CERT_FILE` and
+`SSL_CERT_DIR` environment variables, can provide a custom trust store.
+`JUICE_ENABLE_TURN_TLS` defaults to ON with the OpenSSL backend and OFF with
+GnuTLS or Mbed TLS. Enabling it with either alternate backend also requires
+OpenSSL. When libjuice has TURN TLS disabled, ICE skips `turns:` servers and
+continues gathering with the remaining servers.
+
 The option `PREFER_SYSTEM_LIB` allows to link against the system library rather than building all the submodule. Options `USE_SYSTEM_SRTP`, `USE_SYSTEM_JUICE`, `USE_SYSTEM_USRSCTP`, `USE_SYSTEM_PLOG` and `USE_SYSTEM_JSON` allow to do the same but per submodule, for libsrtp, libjuice, libusrsctp, Plog and Nlohmann JSON respectively.
+
+`USE_SYSTEM_JUICE` requires an installed LibJuice with the EduGeyser ICE mux,
+STUN monitoring, and TURN transport APIs. CMake checks the headers and library
+at configure time.
 
 If you only need Data Channels, the option `NO_MEDIA` allows to make the library lighter by removing media support. Similarly, `NO_WEBSOCKET` removes WebSocket support.
 
 For the sake of performance, the library should be compiled in `Release` mode if you don't plan to debug it.
 
 The CMake build exports the targets with namespace `LibDataChannel::LibDataChannel` and `LibDataChannel::LibDataChannelStatic` to link the library from another CMake project.
+
+The `datachannel-edugeyser` shared library has its own ABI because this fork
+extends public C and C++ structs. Rebuild and relink shared-library consumers
+with the headers supplied by this fork.
 
 ### POSIX-compliant operating systems (including Linux and Apple macOS)
 
@@ -77,7 +95,7 @@ $ nmake
 
 #### Prebuilt Windows libraries
 
-Prebuilt packages for Microsoft Visual C++ are attached to [releases](https://github.com/paullouisageneau/libdatachannel/releases) as `libdatachannel-<version>-windows-<arch>.zip`, for x64, x86, and arm64. They contain the shared library `bin/datachannel.dll` and its import library `lib/datachannel.lib`, built in Release mode against the dynamic C runtime (`/MD`) with media and WebSocket support, the headers, and the CMake package files. OpenSSL is linked statically, so no other DLL is needed. Extract the package and add its directory to `CMAKE_PREFIX_PATH` to use it from CMake:
+Prebuilt packages for Microsoft Visual C++ are attached to releases as `libdatachannel-<version>-windows-<arch>.zip`, for x64, x86, and arm64. They contain the shared library `bin/datachannel-edugeyser-1.dll` and its import library `lib/datachannel-edugeyser.lib`, built in Release mode against the dynamic C runtime (`/MD`) with media and WebSocket support, the headers, and the CMake package files. OpenSSL is linked statically, so no other DLL is needed. Extract the package and add its directory to `CMAKE_PREFIX_PATH` to use it from CMake:
 
 ```cmake
 find_package(LibDataChannel REQUIRED)

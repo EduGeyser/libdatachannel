@@ -440,6 +440,11 @@ optional<std::chrono::milliseconds> PeerConnection::rtt() {
 	return sctpTransport ? sctpTransport->rtt() : nullopt;
 }
 
+optional<std::chrono::milliseconds> PeerConnection::iceRtt() {
+	auto iceTransport = impl()->getIceTransport();
+	return iceTransport ? iceTransport->selectedRtt() : nullopt;
+}
+
 optional<SctpStats> PeerConnection::sctpStats() {
 	auto sctpTransport = impl()->getSctpTransport();
 	return sctpTransport ? sctpTransport->stats() : nullopt;

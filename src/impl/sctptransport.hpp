@@ -15,6 +15,7 @@
 #include "processor.hpp"
 #include "queue.hpp"
 #include "rtc/peerconnection.hpp"
+#include "sctppacketstats.hpp"
 #include "transport.hpp"
 
 #include <condition_variable>
@@ -48,7 +49,7 @@ public:
 
 	void start() override;
 	void stop() override;
-	bool send(message_ptr message) override; // false if buffered
+	bool send(message_ptr message) override; // false if buffered, throws if the message is refused
 	bool flush();
 	void closeStream(unsigned int stream);
 	void close();
@@ -107,6 +108,7 @@ private:
 	struct socket *mSock;
 	std::optional<uint16_t> mNegotiatedStreamsCount;
 	std::atomic<bool> mShutdownComplete = false;
+	std::atomic<bool> mRemoteShutdownStarted = false;
 
 	Processor mProcessor;
 	std::atomic<int> mPendingRecvCount = 0;
@@ -114,7 +116,7 @@ private:
 	std::mutex mRecvMutex;
 	std::recursive_mutex mSendMutex; // buffered amount callback is synchronous
 	Queue<message_ptr> mSendQueue;
-	bool mSendShutdown = false;
+	std::atomic<bool> mSendShutdown = false;
 	std::map<uint16_t, size_t> mBufferedAmount;
 	synchronized_callback<uint16_t, size_t> mBufferedAmountCallback;
 
@@ -128,6 +130,8 @@ private:
 
 	// Stats
 	std::atomic<size_t> mBytesSent = 0, mBytesReceived = 0;
+	std::atomic<uint64_t> mMessagesSent = 0, mMessagesReceived = 0;
+	SctpPacketStats mPacketStats;
 
 	static void UpcallCallback(struct socket *sock, void *arg, int flags);
 	static int WriteCallback(void *sctp_ptr, void *data, size_t len, uint8_t tos, uint8_t set_df);

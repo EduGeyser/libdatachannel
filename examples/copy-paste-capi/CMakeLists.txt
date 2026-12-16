@@ -55,12 +55,12 @@ target_link_libraries(datachannel-copy-paste-capi-answerer LibDataChannel::LibDa
 if(MSVC)
 	add_custom_command(TARGET datachannel-copy-paste-capi-offerer POST_BUILD
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different
-		"$<TARGET_FILE_DIR:datachannel>/datachannel.dll"
+		"$<TARGET_FILE:datachannel>"
 		$<TARGET_FILE_DIR:datachannel-copy-paste-capi-offerer>
 	)
 	add_custom_command(TARGET datachannel-copy-paste-capi-answerer POST_BUILD
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different
-		"$<TARGET_FILE_DIR:datachannel>/datachannel.dll"
+		"$<TARGET_FILE:datachannel>"
 		$<TARGET_FILE_DIR:datachannel-copy-paste-capi-answerer>
 	)
 endif()

@@ -1,6 +1,6 @@
 if (NOT TARGET LibJuice::LibJuice)
 	find_path(JUICE_INCLUDE_DIR juice/juice.h)
-	find_library(JUICE_LIBRARY NAMES juice)
+	find_library(JUICE_LIBRARY NAMES juice-edugeyser juice)
 
 	include(FindPackageHandleStandardArgs)
 	find_package_handle_standard_args(LibJuice DEFAULT_MSG JUICE_LIBRARY JUICE_INCLUDE_DIR)

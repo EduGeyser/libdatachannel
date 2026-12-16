@@ -20,6 +20,40 @@ using namespace std;
 
 template <class T> weak_ptr<T> make_weak_ptr(shared_ptr<T> ptr) { return ptr; }
 
+TestResult test_turn_url_transport() {
+	IceServer tls("turns:localhost?transport=tcp");
+	if (tls.relayType != IceServer::RelayType::TurnTls || tls.port != 5349)
+		return TestResult(false, "Secure TURN URI lost TLS with an explicit TCP transport");
+
+	IceServer tcp("turn:localhost?transport=tcp");
+	if (tcp.relayType != IceServer::RelayType::TurnTcp || tcp.port != 3478)
+		return TestResult(false, "TURN TCP URI chose an unexpected transport or port");
+
+	try {
+		IceServer dtls("turns:localhost?transport=udp");
+		return TestResult(false, "Secure TURN URI accepted unsupported DTLS");
+	} catch (const std::invalid_argument &) {
+		return TestResult(true);
+	}
+}
+
+TestResult test_turn_tls_fallback() {
+	Configuration config;
+	config.disableAutoNegotiation = true;
+	config.iceServers.emplace_back("turns:user:password@127.0.0.1:9?transport=tcp");
+	config.iceServers.emplace_back("turn:user:password@127.0.0.1:9?transport=udp");
+
+	try {
+		PeerConnection peer(config);
+		auto channel = peer.createDataChannel("turn fallback");
+		peer.setLocalDescription();
+		return TestResult(peer.gatheringState() != PeerConnection::GatheringState::New,
+		                  "ICE gathering did not start with mixed TURN transports");
+	} catch (const std::exception &e) {
+		return TestResult(false, e.what());
+	}
+}
+
 TestResult test_turn_connectivity() {
 	InitLogger(LogLevel::Debug);
 

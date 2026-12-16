@@ -28,7 +28,7 @@ target_link_libraries(datachannel-media-sfu LibDataChannel::LibDataChannel nlohm
 if(MSVC)
 	add_custom_command(TARGET datachannel-media-sfu POST_BUILD
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different
-		"$<TARGET_FILE_DIR:datachannel>/datachannel.dll"
+		"$<TARGET_FILE:datachannel>"
 		$<TARGET_FILE_DIR:datachannel-media-sfu>
 	)
 endif()

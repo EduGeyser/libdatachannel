@@ -58,6 +58,12 @@ struct SctpStats {
 	uint32_t retransmittedChunks = 0; // DATA chunks sent again, by fast retransmit or timeout
 	uint32_t gapSacks = 0;            // SACKs received that reported gaps
 	uint32_t duplicateTsnsReceived = 0; // DATA chunks received that had arrived already
+	uint64_t packetsSent = 0;
+	uint64_t messagesSent = 0;
+	uint64_t packetsRetransmitted = 0;
+	uint64_t bytesRetransmitted = 0;  // DATA and I-DATA payload bytes
+	uint64_t packetsReceived = 0;
+	uint64_t messagesReceived = 0;
 };
 
 class RTC_CPP_EXPORT PeerConnection final : CheshireCat<impl::PeerConnection> {
@@ -171,6 +177,7 @@ public:
 	size_t bytesSent();
 	size_t bytesReceived();
 	optional<std::chrono::milliseconds> rtt();
+	optional<std::chrono::milliseconds> iceRtt();
 	optional<SctpStats> sctpStats();
 };
 

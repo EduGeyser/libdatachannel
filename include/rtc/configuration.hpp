@@ -68,6 +68,8 @@ struct RTC_CPP_EXPORT Configuration {
 	std::vector<IceServer> iceServers;
 	optional<ProxyServer> proxyServer; // libnice only
 	optional<string> bindAddress;      // libjuice only, default any
+	bool disableIpv6 = false;
+	std::vector<string> candidateAddresses;
 
 	// Options
 	CertificateType certificateType = CertificateType::Default;

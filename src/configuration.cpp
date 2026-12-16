@@ -47,24 +47,27 @@ IceServer::IceServer(const string &url) {
 		throw std::invalid_argument("Invalid ICE server URL: " + url);
 
 	string scheme = opt[2].value_or("stun");
+	const bool secureTurn = scheme == "turns" || scheme == "TURNS";
 	relayType = RelayType::TurnUdp;
 	if (scheme == "stun" || scheme == "STUN")
 		type = Type::Stun;
 	else if (scheme == "turn" || scheme == "TURN")
 		type = Type::Turn;
-	else if (scheme == "turns" || scheme == "TURNS") {
+	else if (secureTurn) {
 		type = Type::Turn;
 		relayType = RelayType::TurnTls;
 	} else
 		throw std::invalid_argument("Unknown ICE server protocol: " + scheme);
 
-	if (auto &query = opt[15]) {
-		if (query->find("transport=udp") != string::npos)
-			relayType = RelayType::TurnUdp;
-		if (query->find("transport=tcp") != string::npos)
-			relayType = RelayType::TurnTcp;
-		if (query->find("transport=tls") != string::npos)
-			relayType = RelayType::TurnTls;
+	if (type == Type::Turn && opt[15]) {
+		for (const auto &parameter : utils::explode(*opt[15], '&')) {
+			if (parameter == "transport=udp" && secureTurn)
+				throw std::invalid_argument("TURN over DTLS is unsupported");
+			if (parameter == "transport=tcp" && !secureTurn)
+				relayType = RelayType::TurnTcp;
+			if (parameter == "transport=tls")
+				relayType = RelayType::TurnTls;
+		}
 	}
 
 	username = utils::url_decode(opt[6].value_or(""));

@@ -28,6 +28,7 @@ struct IceUdpMuxRequest {
 	string remoteAddress;
 	uint16_t remotePort;
 	uint64_t id = 0; // Zero for the legacy notification-only listener.
+	string localAddress; // Present on a shared endpoint
 };
 
 struct IceUdpMuxListenerConfiguration {
@@ -35,6 +36,7 @@ struct IceUdpMuxListenerConfiguration {
 	optional<string> bindAddress;
 	unsigned int maxPendingRequests = 256;
 	unsigned int requestTimeoutMs = 5000;
+	bool sharedEndpoint = false;
 };
 
 struct IceUdpMuxAdmissionKey {
@@ -56,6 +58,9 @@ struct IceUdpMuxListenerStats {
 	unsigned int agents = 0;
 	unsigned int mappedTuples = 0;
 	unsigned int pendingRequests = 0;
+	uint64_t bytesReceived = 0, sent = 0, bytesSent = 0;
+	uint64_t unroutable = 0, unauthenticated = 0, pendingDropped = 0, replayed = 0, expired = 0;
+	uint64_t applicationRejected = 0, relayDropped = 0, relayFiltered = 0;
 };
 
 // Owns an unaccepted peer. Destruction rejects its request and closes the peer;
@@ -85,6 +90,14 @@ public:
 	IceUdpMuxListener(uint16_t port, optional<string> bindAddress = nullopt);
 	// Retain incoming requests until accepted, rejected, or expired. The callback
 	// runs outside the UDP receive lock; queue slow work on an application executor.
+	// With sharedEndpoint enabled, bind the local addresses with bindEndpointAddress()
+	// and enable holding unknown checks with configureEndpoint(). To accept a check,
+	// create a peer with enableIceUdpMux, iceUdpMuxDirect and disableAutoNegotiation,
+	// the listener's bindAddress, and both port range endpoints set to the listener port.
+	// Apply the matching remote description and pass the matching local ufrag and password
+	// to setLocalDescription().
+	// ICE gathering registers the peer and libjuice replays matching, authenticated checks
+	// automatically. Pass the request ID to reject() to reject a check.
 	IceUdpMuxListener(IceUdpMuxListenerConfiguration config,
 	                  std::function<void(IceUdpMuxRequest)> callback);
 	~IceUdpMuxListener();
@@ -95,7 +108,8 @@ public:
 
 	void OnUnhandledStunRequest(std::function<void(IceUdpMuxRequest)> callback);
 
-	// Verify the retained STUN request before allocating a peer. The returned peer
+	// For a non-shared pending listener, use prepare() then accept() for a new peer
+	// or attach() for an existing peer. Prepare verifies STUN before allocating a peer, which
 	// does not receive packets until accept(). Install callbacks before accepting.
 	// If configuration throws after allocation, peer still belongs to the caller
 	// and must be closed. A request can be prepared only once.
@@ -111,10 +125,13 @@ public:
 	// Drop requests that neither a key nor a registered peer authenticates, natively and
 	// before any callback. nullopt holds every request again. Pending listeners only.
 	void setAdmission(optional<IceUdpMuxAdmission> admission);
+	int bindEndpointAddress(const char *address, char *reason, size_t reasonSize);
+	void configureEndpoint(unsigned int maxPending, uint64_t timeoutMs, bool holdUnknown);
 	IceUdpMuxListenerStats stats() const;
 	// The monitor inherits this listener's exact bind address/port and remains
 	// caller-owned when the listener stops. Stop it separately when no longer needed.
-	shared_ptr<StunUdpMuxMonitor> monitorStun(string serverHost, uint16_t serverPort = 3478);
+	shared_ptr<StunUdpMuxMonitor> monitorStun(string serverHost, uint16_t serverPort = 3478,
+	                                         optional<string> localAddress = nullopt);
 
 private:
 	using CheshireCat<impl::IceUdpMuxListener>::impl;

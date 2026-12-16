@@ -49,6 +49,9 @@ protected:
 
 	// Held across receive + callback so delivery order equals queue order
 	std::recursive_mutex mFlushMutex;
+
+private:
+	bool mFlushingMessages = false;
 };
 
 } // namespace rtc::impl

@@ -120,7 +120,7 @@ jobs:
           "PACKAGE_NAME=libdatachannel-$tag-windows-${{ matrix.arch }}" >> $env:GITHUB_ENV
 
       # OpenSSL is linked statically (built with the /MD runtime by vcpkg) so that
-      # the package only ships datachannel.dll, without OpenSSL DLLs to deploy.
+      # the package only ships the libdatachannel DLL, without OpenSSL DLLs to deploy.
       - name: Install OpenSSL
         run: |
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install openssl:${{ matrix.triplet }}
@@ -154,9 +154,10 @@ jobs:
       - name: Check package content
         run: |
           $stage = "package\$env:PACKAGE_NAME"
+          $dll = "datachannel-edugeyser-1.dll"
           $expected = @(
-            "bin\datachannel.dll",
-            "lib\datachannel.lib",
+            "bin\$dll",
+            "lib\datachannel-edugeyser.lib",
             "include\rtc\rtc.h",
             "include\rtc\rtc.hpp",
             "lib\cmake\LibDataChannel\LibDataChannelConfig.cmake",
@@ -168,9 +169,9 @@ jobs:
           if ($missing) { Write-Error "Missing files in package: $missing"; exit 1 }
           # OpenSSL must be linked statically
           $dumpbin = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
-          $imports = & $dumpbin /nologo /dependents "$stage\bin\datachannel.dll"
+          $imports = & $dumpbin /nologo /dependents "$stage\bin\$dll"
           $imports
-          if ($imports -match "libssl|libcrypto") { Write-Error "datachannel.dll depends on OpenSSL DLLs"; exit 1 }
+          if ($imports -match "libssl|libcrypto") { Write-Error "$dll depends on OpenSSL DLLs"; exit 1 }
 
       - name: Create zip
         working-directory: package

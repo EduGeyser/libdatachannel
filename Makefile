@@ -1,6 +1,8 @@
 # libdatachannel
 
 NAME=libdatachannel
+SHARED_NAME=$(NAME)-edugeyser.so
+SHARED_ABI_VERSION=1
 CXX=$(CROSS)g++
 AR=$(CROSS)ar
 RM=rm -f
@@ -81,7 +83,7 @@ OBJS=$(subst .cpp,.o,$(SRCS))
 TEST_SRCS=$(shell printf "%s " test/*.cpp)
 TEST_OBJS=$(subst .cpp,.o,$(TEST_SRCS))
 
-all: $(NAME).a $(NAME).so tests
+all: $(NAME).a $(SHARED_NAME) tests
 
 src/%.o: src/%.cpp
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) -MMD -MP -o $@ -c $<
@@ -94,8 +96,11 @@ test/%.o: test/%.cpp
 $(NAME).a: $(LOCALLIBS) $(OBJS)
 	$(AR) crf $@ $(OBJS)
 
-$(NAME).so: $(LOCALLIBS) $(OBJS)
-	$(CXX) $(LDFLAGS) -shared -o $@ $(OBJS) $(LDLIBS)
+$(SHARED_NAME): $(SHARED_NAME).$(SHARED_ABI_VERSION)
+	ln -sf $< $@
+
+$(SHARED_NAME).$(SHARED_ABI_VERSION): $(LOCALLIBS) $(OBJS)
+	$(CXX) $(LDFLAGS) -shared -Wl,-soname,$@ -o $@ $(OBJS) $(LDLIBS)
 
 tests: $(NAME).a $(TEST_OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $(TEST_OBJS) $(NAME).a $(LDLIBS)
@@ -109,6 +114,7 @@ clean:
 dist-clean: clean
 	-$(RM) $(NAME).a
 	-$(RM) $(NAME).so
+	-$(RM) $(SHARED_NAME) $(SHARED_NAME).$(SHARED_ABI_VERSION)
 	-$(RM) libusrsctp.a
 	-$(RM) libjuice.a
 	-$(RM) libsrtp2.a

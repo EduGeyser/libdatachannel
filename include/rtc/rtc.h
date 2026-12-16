@@ -16,6 +16,7 @@ extern "C" {
 #endif
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef RTC_STATIC
@@ -228,6 +229,9 @@ typedef struct {
 	bool manualDataChannelDscp;
 	int dataChannelDscp; // 0-63, ignored if manualDataChannelDscp is false (default AF11, DSCP 10)
 	bool iceUdpMuxDirect; // libjuice only, skip a pending listener's admission
+	bool disableIpv6;
+	const char *const *candidateAddresses; // numeric local host candidate allowlist
+	int candidateAddressesCount;
 } rtcConfiguration;
 
 typedef struct {
@@ -241,6 +245,7 @@ typedef struct {
 	uint16_t port;
 	unsigned int maxPendingRequests; // 0 = 256, maximum 4096
 	unsigned int requestTimeoutMs;   // 0 = 5000, maximum 30000
+	bool sharedEndpoint; // Each local address is bound separately on demand
 } rtcIceUdpMuxListenerConfiguration;
 
 typedef struct {
@@ -249,6 +254,7 @@ typedef struct {
 	const char *remoteUfrag;
 	const char *remoteAddress;
 	uint16_t remotePort;
+	const char *localAddress; // Present on a shared endpoint
 } rtcIceUdpMuxRequest;
 
 typedef struct {
@@ -259,6 +265,9 @@ typedef struct {
 	unsigned int agents;
 	unsigned int mappedTuples;
 	unsigned int pendingRequests;
+	uint64_t bytesReceived, sent, bytesSent;
+	uint64_t unroutable, unauthenticated, pendingDropped, replayed, expired;
+	uint64_t applicationRejected, relayDropped, relayFiltered;
 } rtcIceUdpMuxListenerStats;
 
 typedef struct {
@@ -281,13 +290,22 @@ typedef struct {
 typedef void(RTC_API *rtcIceUdpMuxRequestCallbackFunc)(int listener,
 	const rtcIceUdpMuxRequest *request, void *ptr);
 
+// For sharedEndpoint=true, use rtcBindIceUdpMuxEndpointAddress to bind each local address
+// and rtcConfigureIceUdpMuxEndpoint to hold unknown checks. To accept a check, create a peer
+// with enableIceUdpMux, iceUdpMuxDirect and disableAutoNegotiation, the listener's bindAddress,
+// and both port range endpoints set to the listener port. Apply the matching remote SDP and
+// use rtcSetLocalDescriptionEx with the matching local ufrag and password. ICE gathering
+// registers the peer and libjuice replays matching, authenticated checks automatically.
+// Use rtcRejectIceUdpMuxRequest with the request ID to reject a check.
 RTC_C_EXPORT int rtcCreateIceUdpMuxListener(const rtcIceUdpMuxListenerConfiguration *config,
 	rtcIceUdpMuxRequestCallbackFunc cb, void *ptr); // returns listener id
 RTC_C_EXPORT int rtcDeleteIceUdpMuxListener(int listener);
-// Verify STUN authentication, then create and configure the peer without
-// receiving packets. Install peer callbacks before accepting. On every return,
-// *pc >= 0 belongs to the caller, including configuration failures; close and
-// delete it normally. *pc is -1 when no peer was created.
+
+// For sharedEndpoint=false, use prepare then accept for a new peer, or attach for an
+// existing peer. Prepare verifies STUN authentication and configures the peer before
+// it receives packets. Install peer callbacks before accepting. On every return, *pc >= 0
+// belongs to the caller, including configuration failures. Close and delete it normally.
+// *pc is -1 when no peer was created.
 RTC_C_EXPORT int rtcPrepareIceUdpMuxPeer(int listener, uint64_t requestId,
 	const rtcConfiguration *config, const char *remoteSdp,
 	const rtcLocalDescriptionInit *localInit, int *pc);
@@ -296,6 +314,10 @@ RTC_C_EXPORT int rtcAcceptIceUdpMuxPeer(int listener, uint64_t requestId, int pc
 // credentials and remote identity are retained; failure never closes the peer.
 RTC_C_EXPORT int rtcAttachIceUdpMuxPeer(int listener, uint64_t requestId, int pc);
 RTC_C_EXPORT int rtcRejectIceUdpMuxRequest(int listener, uint64_t requestId);
+RTC_C_EXPORT int rtcBindIceUdpMuxEndpointAddress(int listener, const char *address,
+                                                 char *reason, size_t reasonSize);
+RTC_C_EXPORT int rtcConfigureIceUdpMuxEndpoint(int listener, unsigned int maxPending,
+                                               uint64_t timeoutMs, bool holdUnknown);
 RTC_C_EXPORT int rtcGetIceUdpMuxListenerStats(int listener, rtcIceUdpMuxListenerStats *stats);
 // Drop requests that neither a key nor a registered peer authenticates, natively and before
 // any callback. Secrets are copied. NULL holds every request again.
@@ -342,6 +364,8 @@ typedef struct {
 RTC_C_EXPORT int rtcCreateStunUdpMuxMonitor(const rtcStunUdpMuxMonitorConfiguration *config);
 // Prefer this factory when an listener already owns the shared UDP socket.
 RTC_C_EXPORT int rtcCreateIceUdpMuxStunMonitor(int listener, const char *serverHost, uint16_t serverPort);
+RTC_C_EXPORT int rtcCreateIceUdpMuxStunMonitorOnAddress(int listener, const char *serverHost,
+                                                       uint16_t serverPort, const char *localAddress);
 RTC_C_EXPORT int rtcDeleteStunUdpMuxMonitor(int monitor);
 // Copies owned strings/counters/age atomically per resolved server. Reading sends
 // no packets. Returns RTC_ERR_NOT_AVAIL for an unresolved/nonexistent server index.
@@ -404,6 +428,7 @@ RTC_C_EXPORT int rtcGetRemoteMaxMessageSize(int pc);
 
 // Round trip time of the SCTP association in milliseconds, RTC_ERR_NOT_AVAIL until it reports one
 RTC_C_EXPORT int rtcGetRtt(int pc);
+RTC_C_EXPORT int rtcGetIceRtt(int pc);
 
 typedef struct {
 	int rtt;                        // Smoothed round trip time in ms, 0 until sampled or under 1 ms
@@ -420,6 +445,12 @@ typedef struct {
 	unsigned int retransmittedChunks; // DATA chunks sent again, by fast retransmit or timeout
 	unsigned int gapSacks;          // SACKs received that reported gaps
 	unsigned int duplicateTsnsReceived; // DATA chunks received that had arrived already
+	uint64_t packetsSent;
+	uint64_t messagesSent;
+	uint64_t packetsRetransmitted;
+	uint64_t bytesRetransmitted;    // DATA and I-DATA payload bytes
+	uint64_t packetsReceived;
+	uint64_t messagesReceived;
 } rtcSctpStats;
 
 // State of the SCTP association, RTC_ERR_NOT_AVAIL until it is connected
@@ -435,6 +466,7 @@ RTC_C_EXPORT int rtcSetClosedCallback(int id, rtcClosedCallbackFunc cb);
 RTC_C_EXPORT int rtcSetErrorCallback(int id, rtcErrorCallbackFunc cb);
 RTC_C_EXPORT int rtcSetMessageCallback(int id, rtcMessageCallbackFunc cb);
 RTC_C_EXPORT int rtcSendMessage(int id, const char *data, int size);
+RTC_C_EXPORT int rtcSendTextMessage(int id, const char *data, int size);
 RTC_C_EXPORT int rtcClose(int id);
 RTC_C_EXPORT int rtcDelete(int id);
 RTC_C_EXPORT bool rtcIsOpen(int id);
