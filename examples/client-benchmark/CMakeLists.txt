@@ -34,7 +34,7 @@ target_link_libraries(datachannel-client-benchmark LibDataChannel::LibDataChanne
 if(MSVC)
 	add_custom_command(TARGET datachannel-client-benchmark POST_BUILD
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different
-		"$<TARGET_FILE_DIR:datachannel>/datachannel.dll"
+		"$<TARGET_FILE:datachannel>"
 		$<TARGET_FILE_DIR:datachannel-client-benchmark>
 	)
 endif()

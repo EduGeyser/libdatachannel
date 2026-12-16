@@ -48,7 +48,7 @@ target_link_libraries(datachannel-client LibDataChannel::LibDataChannel Threads:
 if(MSVC)
 	add_custom_command(TARGET datachannel-client POST_BUILD
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different
-		"$<TARGET_FILE_DIR:datachannel>/datachannel.dll"
+		"$<TARGET_FILE:datachannel>"
 		$<TARGET_FILE_DIR:datachannel-client>
 	)
 endif()

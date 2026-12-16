@@ -29,7 +29,7 @@ target_link_libraries(datachannel-media-receiver LibDataChannel::LibDataChannel 
 if(MSVC)
 	add_custom_command(TARGET datachannel-media-receiver POST_BUILD
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different
-		"$<TARGET_FILE_DIR:datachannel>/datachannel.dll"
+		"$<TARGET_FILE:datachannel>"
 		$<TARGET_FILE_DIR:datachannel-media-receiver>
 	)
 endif()
